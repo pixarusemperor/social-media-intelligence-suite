@@ -1,0 +1,451 @@
+"""Unit tests for scripts/download_facebook_page_videos.py.
+
+Everything here is hermetic: no network, no browser, no yt-dlp process.
+"""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import download_facebook_page_videos as fb
+
+
+# ---------------------------------------------------------------------------
+# URL canonicalization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://www.facebook.com/santebio237officiel/",
+            "https://www.facebook.com/santebio237officiel",
+        ),
+        (
+            "https://www.facebook.com/santebio237officiel?rdid=abc&share_url=x",
+            "https://www.facebook.com/santebio237officiel",
+        ),
+        (
+            "https://www.facebook.com/profile.php?id=100083419294949&sk=videos",
+            "https://www.facebook.com/profile.php?id=100083419294949",
+        ),
+        (
+            "https://m.facebook.com/somepage/",
+            "https://m.facebook.com/somepage",
+        ),
+    ],
+)
+def test_canonicalize_page_url(raw, expected):
+    assert fb.canonicalize_page_url(raw) == expected
+
+
+def test_resolve_page_url_uses_curl_effective_url(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        assert cmd[0] == "curl"
+        assert cmd[-1] == "https://www.facebook.com/share/1GGaUUuc87/"
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="https://www.facebook.com/santebio237officiel?rdid=1\n"
+        )
+
+    monkeypatch.setattr(fb.subprocess, "run", fake_run)
+    assert fb.resolve_page_url("https://www.facebook.com/share/1GGaUUuc87/") == (
+        "https://www.facebook.com/santebio237officiel"
+    )
+
+
+def test_resolve_page_url_falls_back_to_input_on_error(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        raise OSError("curl missing")
+
+    monkeypatch.setattr(fb.subprocess, "run", fake_run)
+    assert fb.resolve_page_url("https://www.facebook.com/santebio237officiel/") == (
+        "https://www.facebook.com/santebio237officiel"
+    )
+
+
+def test_page_tab_urls_standard_page():
+    assert fb.page_tab_urls("https://www.facebook.com/example") == [
+        "https://www.facebook.com/example/videos",
+        "https://www.facebook.com/example/reels",
+    ]
+
+
+def test_page_tab_urls_profile_php():
+    assert fb.page_tab_urls("https://www.facebook.com/profile.php?id=42") == [
+        "https://www.facebook.com/profile.php?id=42&sk=videos",
+        "https://www.facebook.com/profile.php?id=42&sk=reels_tab",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "slug"),
+    [
+        ("https://www.facebook.com/santebio237officiel", "santebio237officiel"),
+        ("https://www.facebook.com/profile.php?id=42", "profile_42"),
+        ("https://www.facebook.com/", "facebook-page"),
+        ("https://www.facebook.com/some page!!/", "some_page"),
+    ],
+)
+def test_slug_for_url(url, slug):
+    assert fb.slug_for_url(url) == slug
+
+
+# ---------------------------------------------------------------------------
+# Media link extraction
+# ---------------------------------------------------------------------------
+
+
+def test_extract_reel():
+    item = fb.extract_id_and_kind("https://www.facebook.com/reel/123456/?s=abc")
+    assert item == fb.MediaItem("123456", "reel", "https://www.facebook.com/reel/123456/")
+
+
+def test_extract_owner_video():
+    item = fb.extract_id_and_kind(
+        "https://www.facebook.com/100083419294949/videos/257585767070565/?locale=fr_FR"
+    )
+    assert item.kind == "video"
+    assert item.id == "257585767070565"
+    assert item.url == "https://www.facebook.com/100083419294949/videos/257585767070565/"
+
+
+def test_extract_plain_video():
+    item = fb.extract_id_and_kind("https://www.facebook.com/videos/987654321/")
+    assert item == fb.MediaItem(
+        "987654321", "video", "https://www.facebook.com/videos/987654321/"
+    )
+
+
+def test_extract_watch():
+    item = fb.extract_id_and_kind("https://www.facebook.com/watch/?v=555&ref=page")
+    assert item == fb.MediaItem(
+        "555", "video", "https://www.facebook.com/watch/?v=555"
+    )
+
+
+def test_extract_video_php():
+    item = fb.extract_id_and_kind("https://www.facebook.com/video.php?v=777")
+    assert item == fb.MediaItem(
+        "777", "video", "https://www.facebook.com/watch/?v=777"
+    )
+
+
+def test_extract_relative_href():
+    item = fb.extract_id_and_kind("/reel/42/")
+    assert item == fb.MediaItem("42", "reel", "https://www.facebook.com/reel/42/")
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "",
+        "https://www.facebook.com/santebio237officiel",
+        "https://www.facebook.com/santebio237officiel/photos/123",
+        "https://www.facebook.com/watch",
+        "https://example.com/reel/123",
+        "https://www.facebook.com/reel/not-a-number/",
+    ],
+)
+def test_extract_ignores_non_media(href):
+    assert fb.extract_id_and_kind(href) is None
+
+
+# ---------------------------------------------------------------------------
+# Merge + sort
+# ---------------------------------------------------------------------------
+
+
+def test_merge_deduplicates_by_id():
+    items = {}
+    assert fb.merge_item(items, fb.MediaItem("1", "video", "https://x/videos/1/"))
+    assert not fb.merge_item(items, fb.MediaItem("1", "video", "https://x/videos/1/"))
+    assert len(items) == 1
+
+
+def test_merge_prefers_reel_url():
+    items = {}
+    fb.merge_item(items, fb.MediaItem("1", "video", "https://x/videos/1/", "videos-tab"))
+    assert fb.merge_item(items, fb.MediaItem("1", "reel", "https://x/reel/1/", "reels-tab"))
+    assert items["1"].kind == "reel"
+    assert items["1"].url == "https://x/reel/1/"
+    # The original tab provenance is preserved.
+    assert items["1"].source_tab == "videos-tab"
+
+
+def test_merge_keeps_reel_when_video_arrives_later():
+    items = {"1": fb.MediaItem("1", "reel", "https://x/reel/1/")}
+    assert not fb.merge_item(items, fb.MediaItem("1", "video", "https://x/videos/1/"))
+    assert items["1"].kind == "reel"
+
+
+def test_sort_items_newest_first_with_non_numeric_last():
+    items = [
+        fb.MediaItem("12", "reel", "u12"),
+        fb.MediaItem("abc", "video", "uabc"),
+        fb.MediaItem("3", "reel", "u3"),
+    ]
+    assert [item.id for item in fb.sort_items(items)] == ["12", "3", "abc"]
+
+
+# ---------------------------------------------------------------------------
+# Listing outputs
+# ---------------------------------------------------------------------------
+
+
+def test_write_listing_outputs_urls_and_manifest(tmp_path):
+    items = [
+        fb.MediaItem("2", "reel", "https://x/reel/2/", "tab"),
+        fb.MediaItem("1", "video", "https://x/videos/1/", "tab"),
+    ]
+    manifest = fb.write_listing(
+        tmp_path, "https://share/", "https://page", items
+    )
+
+    assert (tmp_path / "urls.txt").read_text() == "https://x/reel/2/\nhttps://x/videos/1/\n"
+    on_disk = json.loads((tmp_path / "manifest.json").read_text())
+    assert on_disk == manifest
+    assert manifest["source_url"] == "https://share/"
+    assert manifest["canonical_url"] == "https://page"
+    assert manifest["total_discovered"] == 2
+    assert manifest["items"][0] == {
+        "id": "2",
+        "kind": "reel",
+        "url": "https://x/reel/2/",
+        "source_tab": "tab",
+    }
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_write_listing_handles_empty_items(tmp_path):
+    manifest = fb.write_listing(tmp_path, "src", "canonical", [])
+    assert (tmp_path / "urls.txt").read_text() == ""
+    assert manifest["items"] == []
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp command + download result
+# ---------------------------------------------------------------------------
+
+
+def test_build_yt_dlp_command_includes_archive_and_info_json(tmp_path):
+    item = fb.MediaItem("42", "reel", "https://x/reel/42/")
+    cmd = fb.build_yt_dlp_command(
+        item, tmp_path, tmp_path / "downloaded.txt", cookies=tmp_path / "cookies.txt"
+    )
+    assert cmd[0] == "yt-dlp"
+    assert cmd[-1] == "https://x/reel/42/"
+    assert cmd[cmd.index("--download-archive") + 1] == str(tmp_path / "downloaded.txt")
+    assert "--write-info-json" in cmd
+    assert cmd[cmd.index("-o") + 1] == str(tmp_path / "%(id)s.%(ext)s")
+    assert cmd[cmd.index("--cookies") + 1] == str(tmp_path / "cookies.txt")
+
+
+def test_build_yt_dlp_command_without_cookies(tmp_path):
+    cmd = fb.build_yt_dlp_command(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"), tmp_path, tmp_path / "a.txt"
+    )
+    assert "--cookies" not in cmd
+
+
+def _fake_yt_dlp_run(media_dir: Path, media_id: str, calls: list):
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        (media_dir / f"{media_id}.mp4").write_bytes(b"video-bytes")
+        (media_dir / f"{media_id}.info.json").write_text(
+            json.dumps({"title": "A title", "duration": 12.5, "view_count": 99})
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return fake_run
+
+
+def test_download_item_success(tmp_path, monkeypatch):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    calls = []
+    monkeypatch.setattr(
+        fb.subprocess, "run", _fake_yt_dlp_run(media_dir, "42", calls)
+    )
+
+    result = fb.download_item(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"),
+        media_dir,
+        tmp_path / "downloaded.txt",
+    )
+
+    assert result["status"] == "ok"
+    assert result["attempts"] == 1
+    assert result["title"] == "A title"
+    assert result["duration"] == 12.5
+    assert result["view_count"] == 99
+    assert result["size_bytes"] == len(b"video-bytes")
+    assert result["file"].endswith("42.mp4")
+    assert len(calls) == 1
+
+
+def test_download_item_retries_then_succeeds(tmp_path, monkeypatch):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    attempts = {"n": 0}
+
+    def flaky_run(cmd, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient")
+        return _fake_yt_dlp_run(media_dir, "42", [])(cmd, **kwargs)
+
+    monkeypatch.setattr(fb.subprocess, "run", flaky_run)
+    result = fb.download_item(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"),
+        media_dir,
+        tmp_path / "downloaded.txt",
+        retries=2,
+    )
+
+    assert result["status"] == "ok"
+    assert result["attempts"] == 2
+
+
+def test_download_item_reports_failure(tmp_path, monkeypatch):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    monkeypatch.setattr(
+        fb.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="ERROR: private video"
+        ),
+    )
+
+    result = fb.download_item(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"),
+        media_dir,
+        tmp_path / "downloaded.txt",
+        retries=1,
+    )
+
+    assert result["status"] == "failed"
+    assert result["file"] is None
+    assert "private video" in result["error"]
+
+
+def test_download_item_success_when_file_exists_despite_nonzero_exit(tmp_path, monkeypatch):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+
+    def run_but_file(cmd, **kwargs):
+        (media_dir / "42.mp4").write_bytes(b"x")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="postprocessing warning")
+
+    monkeypatch.setattr(fb.subprocess, "run", run_but_file)
+    result = fb.download_item(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"),
+        media_dir,
+        tmp_path / "downloaded.txt",
+        retries=1,
+    )
+    assert result["status"] == "ok"
+
+
+def test_download_item_handles_missing_binary(tmp_path, monkeypatch):
+    def raise_oserror(cmd, **kwargs):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(fb.subprocess, "run", raise_oserror)
+    result = fb.download_item(
+        fb.MediaItem("42", "reel", "https://x/reel/42/"),
+        tmp_path / "media",
+        tmp_path / "downloaded.txt",
+        retries=1,
+    )
+    assert result["status"] == "failed"
+    assert "no such file" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# main() integration (discovery mocked, download skipped)
+# ---------------------------------------------------------------------------
+
+
+def test_main_list_only(tmp_path, monkeypatch):
+    async def fake_discover(canonical_url, **kwargs):
+        assert canonical_url == "https://www.facebook.com/santebio237officiel"
+        assert kwargs["max_scrolls"] == 3
+        return [
+            fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+            fb.MediaItem("1", "video", "https://www.facebook.com/videos/1/"),
+        ]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/santebio237officiel")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+
+    code = fb.main([str(tmp_path / "share"), "--out-dir", str(tmp_path / "out"), "--max-scrolls", "3", "--list-only"])
+
+    assert code == 0
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["total_discovered"] == 2
+    assert (tmp_path / "out" / "urls.txt").read_text().splitlines() == [
+        "https://www.facebook.com/reel/2/",
+        "https://www.facebook.com/videos/1/",
+    ]
+
+
+def test_main_downloads_and_records_results(tmp_path, monkeypatch):
+    async def fake_discover(canonical_url, **kwargs):
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+
+    def fake_download(item, media_dir, archive_file, **kwargs):
+        return {
+            **fb.asdict(item),
+            "status": "ok",
+            "file": str(media_dir / "2.mp4"),
+            "size_bytes": 10,
+            "title": "t",
+            "duration": 1,
+            "view_count": 2,
+            "attempts": 1,
+            "error": "",
+        }
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(tmp_path / "out")])
+
+    assert code == 0
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["ok_count"] == 1
+    assert manifest["failed_count"] == 0
+    assert manifest["results"][0]["id"] == "2"
+
+
+def test_main_returns_failure_when_a_download_fails(tmp_path, monkeypatch):
+    async def fake_discover(canonical_url, **kwargs):
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+
+    def fake_download(item, media_dir, archive_file, **kwargs):
+        return {
+            **fb.asdict(item),
+            "status": "failed",
+            "file": None,
+            "size_bytes": 0,
+            "title": "",
+            "duration": None,
+            "view_count": None,
+            "attempts": 1,
+            "error": "boom",
+        }
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(tmp_path / "out")])
+
+    assert code == 1
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["failed_count"] == 1

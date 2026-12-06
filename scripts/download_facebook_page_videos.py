@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""
+Zero-Apify Facebook Page Videos & Reels Lister and Downloader.
+
+Lists every public video and reel of a Facebook page by scrolling the rendered
+/videos and /reels tabs with headless Playwright Chromium, deduplicates the
+media IDs, and downloads each item concurrently with yt-dlp.
+
+No Apify token, Actor, or credit is used anywhere in this pipeline.
+
+Pipeline:
+1. Resolve /share/... short links to the canonical page URL (curl redirect).
+2. Scroll /videos and /reels in headless Chromium until no new links appear.
+3. Write urls.txt + manifest.json (one entry per unique video/reel ID).
+4. Download .mp4 + .info.json per item via yt-dlp, resumable through
+   --download-archive, with a bounded retry per item.
+5. Record per-item results back into manifest.json.
+
+Usage:
+    python3 scripts/download_facebook_page_videos.py \
+        "https://www.facebook.com/share/1GGaUUuc87/" \
+        --out-dir /root/facebook-downloads/santebio237officiel
+
+    # List only, no download:
+    python3 scripts/download_facebook_page_videos.py <page-url> --list-only
+
+Requires: playwright (with Chromium installed) and the yt-dlp binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+FACEBOOK_ORIGIN = "https://www.facebook.com"
+DEFAULT_OUTPUT_ROOT = Path("/root/facebook-downloads")
+BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+MODAL_CLOSE_SELECTORS = [
+    'div[aria-label="Close"]',
+    'button[aria-label="Close"]',
+    '[role="dialog"] [aria-label="Close"]',
+    'div[aria-label="Fermer"]',
+    'div[aria-label="Fermer"] [role="button"]',
+]
+DEFAULT_FORMAT = "best[ext=mp4]/best"
+
+
+@dataclass(frozen=True)
+class MediaItem:
+    """One unique Facebook video or reel discovered on a page."""
+
+    id: str
+    kind: str  # "reel" | "video"
+    url: str
+    source_tab: str = ""
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def log(message: str) -> None:
+    print(f"[{timestamp()}] {message}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (unit-tested)
+# ---------------------------------------------------------------------------
+
+
+def canonicalize_page_url(url: str) -> str:
+    """Strip share/query noise and keep the canonical page path.
+
+    ``profile.php?id=...`` pages keep their id parameter because the id is the
+    page identity; every other page keeps only scheme, host, and path.
+    """
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme or "https"
+    host = parsed.netloc or urlparse(FACEBOOK_ORIGIN).netloc
+    path = parsed.path.rstrip("/")
+    if path.endswith("/profile.php"):
+        ids = parse_qs(parsed.query).get("id")
+        if ids:
+            return f"{scheme}://{host}/profile.php?id={ids[0]}"
+    return f"{scheme}://{host}{path}"
+
+
+def resolve_page_url(url: str, curl_bin: str = "curl", timeout: int = 15) -> str:
+    """Resolve /share/... redirects to the canonical Facebook page URL."""
+    try:
+        result = subprocess.run(
+            [
+                curl_bin,
+                "-sIL",
+                "-m",
+                str(timeout),
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 5,
+            check=False,
+        )
+        effective = (result.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        effective = ""
+    if "facebook.com" not in effective:
+        effective = url
+    return canonicalize_page_url(effective)
+
+
+def page_tab_urls(canonical_url: str) -> list[str]:
+    """Return the /videos and /reels tab URLs for a canonical page URL."""
+    if "profile.php?id=" in canonical_url:
+        return [
+            f"{canonical_url}&sk=videos",
+            f"{canonical_url}&sk=reels_tab",
+        ]
+    base = canonical_url.rstrip("/")
+    return [f"{base}/videos", f"{base}/reels"]
+
+
+def slug_for_url(url: str) -> str:
+    """Derive a filesystem-friendly slug from a page URL."""
+    parsed = urlparse(url)
+    if parsed.path.rstrip("/").endswith("/profile.php"):
+        ids = parse_qs(parsed.query).get("id")
+        if ids:
+            return f"profile_{ids[0]}"
+    segment = parsed.path.strip("/").split("/")[-1]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", segment).strip("._-")
+    return slug or "facebook-page"
+
+
+def extract_id_and_kind(href: str) -> MediaItem | None:
+    """Parse a Facebook href into a :class:`MediaItem`.
+
+    Supports /reel/<id>, /videos/<id>, /<owner>/videos/<id>, /watch/?v=<id>,
+    and /video.php?v=<id>. Query strings and fragments are ignored.
+    """
+    if not href:
+        return None
+    if href.startswith("/"):
+        href = FACEBOOK_ORIGIN + href
+    if not urlparse(href).netloc.endswith("facebook.com"):
+        return None
+    clean = href.split("#")[0].split("?")[0].rstrip("/")
+
+    match = re.search(r"/reel/(\d+)$", clean)
+    if match:
+        media_id = match.group(1)
+        return MediaItem(media_id, "reel", f"{FACEBOOK_ORIGIN}/reel/{media_id}/")
+
+    match = re.search(r"/videos/(?:[^/]+/)?(\d+)$", clean)
+    if match:
+        media_id = match.group(1)
+        return MediaItem(media_id, "video", clean + "/")
+
+    for pattern in (r"[?&]v=(\d+)",):
+        match = re.search(pattern, href)
+        if match and ("/watch" in href or "/video.php" in href):
+            media_id = match.group(1)
+            return MediaItem(media_id, "video", f"{FACEBOOK_ORIGIN}/watch/?v={media_id}")
+
+    return None
+
+
+def merge_item(items: dict[str, MediaItem], item: MediaItem) -> bool:
+    """Insert ``item`` into ``items``; return True when the mapping changed.
+
+    A reel URL is preferred over a video URL for the same media ID because the
+    reel permalink is the canonical short form.
+    """
+    existing = items.get(item.id)
+    if existing is None:
+        items[item.id] = item
+        return True
+    if existing.kind != "reel" and item.kind == "reel":
+        items[item.id] = replace(item, source_tab=existing.source_tab or item.source_tab)
+        return True
+    return False
+
+
+def sort_items(items: list[MediaItem]) -> list[MediaItem]:
+    """Newest first: numeric IDs descending, non-numeric IDs last."""
+
+    def key(item: MediaItem) -> tuple[int, int, str]:
+        if item.id.isdigit():
+            return (0, -int(item.id), "")
+        return (1, 0, item.id)
+
+    return sorted(items, key=key)
+
+
+def build_manifest(source_url: str, canonical_url: str, items: list[MediaItem]) -> dict:
+    return {
+        "source_url": source_url,
+        "canonical_url": canonical_url,
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
+        "total_discovered": len(items),
+        "items": [asdict(item) for item in items],
+    }
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_listing(
+    out_dir: Path, source_url: str, canonical_url: str, items: list[MediaItem]
+) -> dict:
+    """Write urls.txt + manifest.json and return the manifest."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    urls = "\n".join(item.url for item in items)
+    (out_dir / "urls.txt").write_text(urls + ("\n" if urls else ""), encoding="utf-8")
+    manifest = build_manifest(source_url, canonical_url, items)
+    write_json_atomic(out_dir / "manifest.json", manifest)
+    return manifest
+
+
+def build_yt_dlp_command(
+    item: MediaItem,
+    media_dir: Path,
+    archive_file: Path,
+    yt_dlp_bin: str = "yt-dlp",
+    cookies: Path | None = None,
+    video_format: str = DEFAULT_FORMAT,
+) -> list[str]:
+    """Build the yt-dlp argv for one media item."""
+    command = [
+        yt_dlp_bin,
+        "--no-warnings",
+        "--no-update",
+        "--no-playlist",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+        "--download-archive",
+        str(archive_file),
+        "-f",
+        video_format,
+        "--merge-output-format",
+        "mp4",
+        "--write-info-json",
+        "-o",
+        str(media_dir / "%(id)s.%(ext)s"),
+    ]
+    if cookies is not None:
+        command += ["--cookies", str(cookies)]
+    command.append(item.url)
+    return command
+
+
+def find_media_file(media_dir: Path, media_id: str) -> Path | None:
+    """Return the downloaded media file for ``media_id``, if any."""
+    for candidate in sorted(media_dir.glob(f"{media_id}.*")):
+        if candidate.suffix in {".json", ".part", ".ytdl"}:
+            continue
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
+def read_info_json(media_dir: Path, media_id: str) -> dict:
+    info_path = media_dir / f"{media_id}.info.json"
+    try:
+        return json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def download_item(
+    item: MediaItem,
+    media_dir: Path,
+    archive_file: Path,
+    *,
+    yt_dlp_bin: str = "yt-dlp",
+    cookies: Path | None = None,
+    video_format: str = DEFAULT_FORMAT,
+    timeout: int = 600,
+    retries: int = 2,
+) -> dict:
+    """Download one item with yt-dlp, retrying transient failures."""
+    media_dir.mkdir(parents=True, exist_ok=True)
+    command = build_yt_dlp_command(
+        item, media_dir, archive_file, yt_dlp_bin, cookies, video_format
+    )
+    last_error = ""
+    attempts = 0
+    for attempt in range(1, max(1, retries) + 1):
+        attempts = attempt
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout, check=False
+            )
+            last_error = (result.stderr or result.stdout or "").strip()[-500:]
+        except subprocess.TimeoutExpired:
+            last_error = f"yt-dlp timed out after {timeout}s"
+        except OSError as exc:
+            last_error = f"failed to execute {yt_dlp_bin}: {exc}"
+        media_file = find_media_file(media_dir, item.id)
+        if media_file is not None:
+            info = read_info_json(media_dir, item.id)
+            return {
+                **asdict(item),
+                "status": "ok",
+                "file": str(media_file),
+                "size_bytes": media_file.stat().st_size,
+                "title": info.get("title") or "",
+                "duration": info.get("duration"),
+                "view_count": info.get("view_count"),
+                "attempts": attempts,
+                "error": "",
+            }
+    return {
+        **asdict(item),
+        "status": "failed",
+        "file": None,
+        "size_bytes": 0,
+        "title": "",
+        "duration": None,
+        "view_count": None,
+        "attempts": attempts,
+        "error": last_error,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Browser discovery
+# ---------------------------------------------------------------------------
+
+
+async def dismiss_modals(page) -> None:
+    for selector in MODAL_CLOSE_SELECTORS:
+        try:
+            locator = page.locator(selector).first
+            if await locator.is_visible(timeout=400):
+                await locator.click()
+                await page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+
+async def _route_block_heavy(route) -> None:
+    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def scrape_tab(
+    context,
+    tab_url: str,
+    max_scrolls: int,
+    stagnant_limit: int,
+    scroll_pause_ms: int = 2000,
+) -> dict[str, MediaItem]:
+    """Scroll one tab until ``stagnant_limit`` consecutive scrolls add nothing."""
+    page = await context.new_page()
+    await page.route("**/*", _route_block_heavy)
+    found: dict[str, MediaItem] = {}
+    log(f"[discover] Opening {tab_url}")
+    try:
+        await page.goto(tab_url, wait_until="domcontentloaded", timeout=35000)
+    except Exception as exc:  # navigation errors are non-fatal; scrape what loaded
+        log(f"[discover] Warning loading {tab_url}: {exc}")
+
+    await page.wait_for_timeout(3500)
+    await dismiss_modals(page)
+
+    stagnant = 0
+    for step in range(max_scrolls):
+        hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
+        added = 0
+        for href in hrefs:
+            item = extract_id_and_kind(href)
+            if item is not None and merge_item(found, replace(item, source_tab=tab_url)):
+                added += 1
+
+        stagnant = 0 if added else stagnant + 1
+        if step % 5 == 0 or added:
+            log(
+                f"[discover] {tab_url} step={step} total={len(found)} "
+                f"(+{added}, stagnant={stagnant}/{stagnant_limit})"
+            )
+        if stagnant >= stagnant_limit:
+            break
+
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(scroll_pause_ms)
+        if step % 4 == 0:
+            await dismiss_modals(page)
+
+    await page.close()
+    return found
+
+
+async def discover_page_items(
+    canonical_url: str,
+    *,
+    max_scrolls: int = 80,
+    stagnant_limit: int = 6,
+    headed: bool = False,
+) -> list[MediaItem]:
+    """Scroll every media tab of a page and return unique items, newest first."""
+    from playwright.async_api import async_playwright
+
+    merged: dict[str, MediaItem] = {}
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=not headed, args=["--no-sandbox"])
+        context = await browser.new_context(
+            user_agent=USER_AGENT,
+            viewport={"width": 1280, "height": 900},
+            locale="en-US",
+        )
+        try:
+            for tab_url in page_tab_urls(canonical_url):
+                tab_items = await scrape_tab(
+                    context,
+                    tab_url,
+                    max_scrolls=max_scrolls,
+                    stagnant_limit=stagnant_limit,
+                )
+                for item in tab_items.values():
+                    merge_item(merged, item)
+        finally:
+            await browser.close()
+
+    return sort_items(list(merged.values()))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def run_downloads(
+    items: list[MediaItem],
+    media_dir: Path,
+    archive_file: Path,
+    *,
+    workers: int,
+    yt_dlp_bin: str,
+    cookies: Path | None,
+    video_format: str,
+    retries: int,
+) -> list[dict]:
+    results: list[dict] = []
+    log(f"[download] Starting {len(items)} downloads with {workers} workers...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(
+                download_item,
+                item,
+                media_dir,
+                archive_file,
+                yt_dlp_bin=yt_dlp_bin,
+                cookies=cookies,
+                video_format=video_format,
+                retries=retries,
+            ): item
+            for item in items
+        }
+        for index, future in enumerate(as_completed(futures), 1):
+            result = future.result()
+            results.append(result)
+            size_mb = result["size_bytes"] / (1024 * 1024)
+            detail = f"{size_mb:.1f} MB" if result["status"] == "ok" else result["error"][-120:]
+            log(
+                f"[download] ({index}/{len(items)}) {result['id']} "
+                f"[{result['kind']}] -> {result['status']} {detail}"
+            )
+    return results
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "List and download every public video and reel of a Facebook page "
+            "with Playwright + yt-dlp, using zero Apify credits."
+        )
+    )
+    parser.add_argument("url", help="Facebook page URL or /share/... short link")
+    parser.add_argument(
+        "--out-dir",
+        default="",
+        help=f"Output directory (default: {DEFAULT_OUTPUT_ROOT}/<page-slug>)",
+    )
+    parser.add_argument(
+        "--max-scrolls", type=int, default=80, help="Max scroll steps per tab (default: 80)"
+    )
+    parser.add_argument(
+        "--stagnant-limit",
+        type=int,
+        default=6,
+        help="Stop a tab after N scrolls with no new items (default: 6)",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=4, help="Concurrent yt-dlp downloads (default: 4)"
+    )
+    parser.add_argument(
+        "--limit", type=int, default=0, help="Optional cap on items to download"
+    )
+    parser.add_argument(
+        "--list-only", action="store_true", help="Only list media; skip downloading"
+    )
+    parser.add_argument(
+        "--headed", action="store_true", help="Show the Chromium window (debugging)"
+    )
+    parser.add_argument(
+        "--cookies", default="", help="Optional cookies.txt file passed to yt-dlp"
+    )
+    parser.add_argument(
+        "--video-format",
+        default=DEFAULT_FORMAT,
+        help=f"yt-dlp format selector (default: {DEFAULT_FORMAT!r})",
+    )
+    parser.add_argument(
+        "--retries", type=int, default=2, help="yt-dlp attempts per item (default: 2)"
+    )
+    parser.add_argument(
+        "--yt-dlp", default="yt-dlp", help="yt-dlp executable (default: yt-dlp)"
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=600, help="Per-attempt download timeout in seconds"
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    canonical = resolve_page_url(args.url)
+    slug = slug_for_url(canonical)
+    out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUTPUT_ROOT / slug
+    media_dir = out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cookies = Path(args.cookies) if args.cookies else None
+
+    log(f"[init] Input: {args.url} -> Canonical: {canonical}")
+    log(f"[init] Output dir: {out_dir}")
+
+    items = asyncio.run(
+        discover_page_items(
+            canonical,
+            max_scrolls=args.max_scrolls,
+            stagnant_limit=args.stagnant_limit,
+            headed=args.headed,
+        )
+    )
+    log(f"[discover] Total unique videos & reels found: {len(items)}")
+    manifest = write_listing(out_dir, args.url, canonical, items)
+
+    if args.list_only:
+        log(f"[done] List-only mode. Saved {out_dir / 'urls.txt'} and {out_dir / 'manifest.json'}")
+        return 0
+
+    targets = items[: args.limit] if args.limit > 0 else items
+    archive_file = out_dir / "downloaded.txt"
+    results = run_downloads(
+        targets,
+        media_dir,
+        archive_file,
+        workers=max(1, args.workers),
+        yt_dlp_bin=args.yt_dlp,
+        cookies=cookies,
+        video_format=args.video_format,
+        retries=args.retries,
+    )
+
+    manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["ok_count"] = sum(1 for result in results if result["status"] == "ok")
+    manifest["failed_count"] = sum(1 for result in results if result["status"] != "ok")
+    manifest["results"] = sorted(
+        results, key=lambda result: (0, -int(result["id"])) if result["id"].isdigit() else (1, 0)
+    )
+    write_json_atomic(out_dir / "manifest.json", manifest)
+
+    log(
+        f"[done] Downloaded {manifest['ok_count']}/{len(targets)} "
+        f"(failed={manifest['failed_count']}). Manifest: {out_dir / 'manifest.json'}"
+    )
+    return 0 if manifest["failed_count"] == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
