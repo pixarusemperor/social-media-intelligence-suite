@@ -340,22 +340,26 @@ def find_media_file(media_dir: Path, media_id: str) -> Path | None:
 def read_info_json(media_dir: Path, media_id: str) -> dict:
     info_path = media_dir / f"{media_id}.info.json"
     try:
-        return json.loads(info_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def completed_result(item: MediaItem, media_file: Path, attempts: int = 1) -> dict:
     """Build the manifest row for an item whose media file is on disk."""
     info = read_info_json(media_file.parent, item.id)
+    title = info.get("title")
+    duration = info.get("duration")
+    view_count = info.get("view_count")
     return {
         **asdict(item),
         "status": "ok",
         "file": str(media_file),
         "size_bytes": media_file.stat().st_size,
-        "title": info.get("title") or "",
-        "duration": info.get("duration"),
-        "view_count": info.get("view_count"),
+        "title": title if isinstance(title, str) else "",
+        "duration": duration if isinstance(duration, (int, float)) else None,
+        "view_count": view_count if isinstance(view_count, int) else None,
         "attempts": attempts,
         "error": "",
     }
@@ -464,16 +468,21 @@ async def scrape_tab(
     max_scrolls: int,
     stagnant_limit: int,
     scroll_pause_ms: int = 2000,
-) -> dict[str, MediaItem]:
-    """Scroll one tab until ``stagnant_limit`` consecutive scrolls add nothing."""
+) -> tuple[dict[str, MediaItem], bool]:
+    """Scroll one tab until ``stagnant_limit`` consecutive scrolls add nothing.
+
+    Returns the items found and whether the tab failed to load or scrape fully.
+    """
     page = await context.new_page()
     await page.route("**/*", _route_block_heavy)
     found: dict[str, MediaItem] = {}
+    failed = False
     log(f"[discover] Opening {tab_url}")
     try:
         await page.goto(tab_url, wait_until="domcontentloaded", timeout=35000)
     except Exception as exc:  # navigation errors are non-fatal; scrape what loaded
         log(f"[discover] Warning loading {tab_url}: {exc}")
+        failed = True
 
     stagnant = 0
     try:
@@ -502,12 +511,13 @@ async def scrape_tab(
                 await dismiss_modals(page)
     except Exception as exc:
         log(f"[discover] Warning scraping {tab_url} after {len(found)} items: {exc}")
+        failed = True
     finally:
         try:
             await page.close()
         except Exception as exc:
             log(f"[discover] Warning closing {tab_url}: {exc}")
-    return found
+    return found, failed
 
 
 async def discover_page_items(
@@ -516,11 +526,16 @@ async def discover_page_items(
     max_scrolls: int = 80,
     stagnant_limit: int = 6,
     headed: bool = False,
-) -> list[MediaItem]:
-    """Scroll every media tab of a page and return unique items, newest first."""
+) -> tuple[list[MediaItem], list[str]]:
+    """Scroll every media tab of a page and return unique items, newest first.
+
+    The second value lists the tab URLs that failed to load or scrape fully, so
+    callers can refuse to treat a partial listing as the page's complete one.
+    """
     from playwright.async_api import async_playwright
 
     merged: dict[str, MediaItem] = {}
+    failed_tabs: list[str] = []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=not headed, args=["--no-sandbox"])
         context = await browser.new_context(
@@ -530,18 +545,20 @@ async def discover_page_items(
         )
         try:
             for tab_url in page_tab_urls(canonical_url):
-                tab_items = await scrape_tab(
+                tab_items, tab_failed = await scrape_tab(
                     context,
                     tab_url,
                     max_scrolls=max_scrolls,
                     stagnant_limit=stagnant_limit,
                 )
+                if tab_failed:
+                    failed_tabs.append(tab_url)
                 for item in tab_items.values():
                     merge_item(merged, item)
         finally:
             await browser.close()
 
-    return sort_items(list(merged.values()))
+    return sort_items(list(merged.values())), failed_tabs
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +570,7 @@ def read_manifest(path: Path) -> dict:
     """Read a manifest.json payload written by this tool; empty when absent."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -725,10 +742,12 @@ def main(argv: list[str] | None = None) -> int:
     log(f"[init] Input: {args.url} -> Canonical: {canonical}")
     log(f"[init] Output dir: {out_dir}")
 
-    items = (
-        load_manifest_items(Path(args.from_manifest))
-        if args.from_manifest
-        else asyncio.run(
+    items: list[MediaItem]
+    failed_tabs: list[str] = []
+    if args.from_manifest:
+        items = load_manifest_items(Path(args.from_manifest))
+    else:
+        items, failed_tabs = asyncio.run(
             discover_page_items(
                 canonical,
                 max_scrolls=args.max_scrolls,
@@ -736,7 +755,6 @@ def main(argv: list[str] | None = None) -> int:
                 headed=args.headed,
             )
         )
-    )
     if args.from_manifest:
         log(f"[discover] Reused {len(items)} items from {args.from_manifest}")
     else:
@@ -754,15 +772,27 @@ def main(argv: list[str] | None = None) -> int:
                 "make sure Facebook served the page instead of a login or blocked page."
             )
         return 2
-    manifest = write_listing(out_dir, args.url, canonical, items)
+    if failed_tabs:
+        manifest = build_manifest(args.url, canonical, items)
+        log(
+            f"[error] Incomplete discovery: {', '.join(failed_tabs)} failed to load "
+            f"fully. Leaving {manifest_path} and urls.txt untouched; continuing with "
+            f"the {len(items)} item(s) found this run."
+        )
+    else:
+        manifest = write_listing(out_dir, args.url, canonical, items)
     record_results(
         manifest,
         reconcile_results(items, prior_results, [], media_dir),
         prior_manifest,
     )
-    write_json_atomic(manifest_path, manifest)
+    if not failed_tabs:
+        write_json_atomic(manifest_path, manifest)
 
     if args.list_only:
+        if failed_tabs:
+            log("[error] Partial discovery; listing not written.")
+            return 1
         log(f"[done] List-only mode. Saved {out_dir / 'urls.txt'} and {manifest_path}")
         return 0
 
@@ -784,13 +814,16 @@ def main(argv: list[str] | None = None) -> int:
         reconcile_results(items, prior_results, results, media_dir),
         prior_manifest,
     )
-    write_json_atomic(manifest_path, manifest)
+    if not failed_tabs:
+        write_json_atomic(manifest_path, manifest)
 
     log(
         f"[done] Collection: {manifest['ok_count']}/{manifest['total_discovered']} downloaded "
         f"(failed={manifest['failed_count']}); this run targeted {len(targets)} item(s). "
         f"Manifest: {manifest_path}"
     )
+    if failed_tabs:
+        return 1
     return 0 if manifest["failed_count"] == 0 else 1
 
 

@@ -486,7 +486,7 @@ def test_main_list_only(tmp_path, monkeypatch):
         return [
             fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
             fb.MediaItem("1", "video", "https://www.facebook.com/videos/1/"),
-        ]
+        ], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/santebio237officiel")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -537,7 +537,7 @@ def test_main_from_manifest_skips_discovery(tmp_path, monkeypatch):
 
 def test_main_downloads_and_records_results(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
-        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")], []
 
     def fake_download(item, media_dir, **kwargs):
         (media_dir / f"{item.id}.mp4").write_bytes(b"ten bytes!")
@@ -561,7 +561,7 @@ def test_main_downloads_and_records_results(tmp_path, monkeypatch):
 
 def test_main_returns_failure_when_a_download_fails(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
-        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")], []
 
     def fake_download(item, media_dir, **kwargs):
         return {
@@ -589,7 +589,7 @@ def test_main_returns_failure_when_a_download_fails(tmp_path, monkeypatch):
 
 def test_main_forwards_timeout_to_download_item(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
-        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")], []
 
     seen = {}
 
@@ -618,7 +618,7 @@ def test_main_forwards_timeout_to_download_item(tmp_path, monkeypatch):
 
 def test_main_fails_without_listing_when_discovery_finds_nothing(tmp_path, monkeypatch):
     async def empty_discover(canonical_url, **kwargs):
-        return []
+        return [], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/watch")
     monkeypatch.setattr(fb, "discover_page_items", empty_discover)
@@ -833,7 +833,7 @@ def test_main_drops_results_for_videos_removed_from_the_page(tmp_path, monkeypat
     remaining = [prior_items[1], prior_items[2]]
 
     async def fake_discover(canonical_url, **kwargs):
-        return remaining
+        return remaining, []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -874,7 +874,7 @@ def test_main_clears_a_stale_failure_when_the_file_exists(tmp_path, monkeypatch)
     (out / "7.mp4").write_bytes(b"done")
 
     async def fake_discover(canonical_url, **kwargs):
-        return [item]
+        return [item], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -906,7 +906,7 @@ def test_main_list_only_keeps_the_recorded_download_time(tmp_path, monkeypatch):
     _recorded_manifest(out, item, "2026-01-01T00:00:00+00:00")
 
     async def fake_discover(canonical_url, **kwargs):
-        return [item]
+        return [item], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -927,7 +927,7 @@ def test_main_keeps_the_download_time_when_nothing_is_left_to_download(
     _recorded_manifest(out, item, "2026-01-01T00:00:00+00:00")
 
     async def fake_discover(canonical_url, **kwargs):
-        return [item]
+        return [item], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -957,7 +957,7 @@ def test_main_ignores_malformed_prior_results(tmp_path, monkeypatch, prior_resul
     (out / "9.mp4").write_bytes(b"done")
 
     async def fake_discover(canonical_url, **kwargs):
-        return [item]
+        return [item], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -992,7 +992,7 @@ def test_main_coerces_a_non_numeric_prior_attempt_count(tmp_path, monkeypatch):
     (out / "9.mp4").write_bytes(b"done")
 
     async def fake_discover(canonical_url, **kwargs):
-        return [item]
+        return [item], []
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -1007,9 +1007,10 @@ def test_main_coerces_a_non_numeric_prior_attempt_count(tmp_path, monkeypatch):
 
 
 class _FakePage:
-    def __init__(self, href_batches, fail_on_eval_call=None):
+    def __init__(self, href_batches, fail_on_eval_call=None, fail_on_goto=False):
         self.href_batches = list(href_batches)
         self.fail_on_eval_call = fail_on_eval_call
+        self.fail_on_goto = fail_on_goto
         self.eval_calls = 0
         self.closed = False
 
@@ -1018,6 +1019,8 @@ class _FakePage:
 
     async def goto(self, url, **kwargs):
         self.goto_url = url
+        if self.fail_on_goto:
+            raise RuntimeError("net::ERR_TIMED_OUT")
 
     async def wait_for_timeout(self, milliseconds):
         return None
@@ -1052,7 +1055,7 @@ def test_scrape_tab_keeps_collected_items_when_page_errors(monkeypatch):
         [["https://www.facebook.com/reel/42/"]], fail_on_eval_call=2
     )
 
-    found = asyncio.run(
+    found, failed = asyncio.run(
         fb.scrape_tab(
             _FakeContext(page),
             "https://www.facebook.com/example/videos",
@@ -1062,5 +1065,166 @@ def test_scrape_tab_keeps_collected_items_when_page_errors(monkeypatch):
     )
 
     assert list(found) == ["42"]
+    assert failed
     assert page.closed
+
+
+def test_scrape_tab_reports_failure_when_navigation_fails(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    page = _FakePage([], fail_on_goto=True)
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/videos",
+            max_scrolls=5,
+            stagnant_limit=1,
+        )
+    )
+
+    assert found == {}
+    assert failed
+    assert page.closed
+
+
+def test_scrape_tab_reports_success_after_a_clean_scroll(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    page = _FakePage([["https://www.facebook.com/reel/42/"]])
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/videos",
+            max_scrolls=5,
+            stagnant_limit=1,
+        )
+    )
+
+    assert list(found) == ["42"]
+    assert not failed
+
+
+def test_main_keeps_the_prior_manifest_when_a_tab_fails(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    prior_items = [
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+        fb.MediaItem("1", "reel", "https://www.facebook.com/reel/1/"),
+    ]
+    prior = fb.write_listing(out, "src", "https://www.facebook.com/example", prior_items)
+    prior["results"] = [_ok_row(item, out) for item in prior_items]
+    prior["ok_count"] = 2
+    prior["failed_count"] = 0
+    (out / "manifest.json").write_text(json.dumps(prior, indent=2))
+    (out / "urls.txt").write_text("prior urls\n")
+    for item in prior_items:
+        (out / f"{item.id}.mp4").write_bytes(b"done")
+    manifest_before = (out / "manifest.json").read_text()
+    urls_before = (out / "urls.txt").read_text()
+
+    new_item = fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/")
+    failed_tab = "https://www.facebook.com/example/videos"
+
+    async def partial_discover(canonical_url, **kwargs):
+        return [new_item], [failed_tab]
+
+    downloaded = []
+
+    def fake_download(item, media_dir, **kwargs):
+        downloaded.append(item.id)
+        (media_dir / f"{item.id}.mp4").write_bytes(b"new")
+        return _ok_row(item, media_dir)
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", partial_discover)
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code != 0
+    assert downloaded == ["3"]
+    assert (out / "manifest.json").read_text() == manifest_before
+    assert (out / "urls.txt").read_text() == urls_before
+    assert (out / "3.mp4").is_file()
+
+
+def test_main_does_not_write_a_listing_for_a_partial_list_only_run(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+
+    async def partial_discover(canonical_url, **kwargs):
+        return [fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/")], [
+            "https://www.facebook.com/example/reels"
+        ]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", partial_discover)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out), "--list-only"])
+
+    assert code != 0
+    assert not (out / "manifest.json").exists()
+    assert not (out / "urls.txt").exists()
+
+
+def test_read_info_json_ignores_non_object_payloads(tmp_path):
+    (tmp_path / "9.info.json").write_text("[1, 2, 3]")
+    (tmp_path / "8.info.json").write_text('"oops"')
+    (tmp_path / "7.info.json").write_bytes(b'{"title": "\xff"}')
+
+    assert fb.read_info_json(tmp_path, "9") == {}
+    assert fb.read_info_json(tmp_path, "8") == {}
+    assert fb.read_info_json(tmp_path, "7") == {}
+
+
+def test_completed_result_ignores_mistyped_info_fields(tmp_path):
+    media_file = tmp_path / "9.mp4"
+    media_file.write_bytes(b"done")
+    (tmp_path / "9.info.json").write_text(
+        json.dumps({"title": ["x"], "duration": "long", "view_count": "many"})
+    )
+
+    row = fb.completed_result(fb.MediaItem("9", "reel", "https://x/reel/9/"), media_file)
+
+    assert row["status"] == "ok"
+    assert row["title"] == ""
+    assert row["duration"] is None
+    assert row["view_count"] is None
+
+
+def test_read_manifest_ignores_undecodable_bytes(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_bytes(b'{"items": [\xff\xfe\x00 nonsense')
+
+    assert fb.read_manifest(path) == {}
+    assert fb.load_manifest_items(path) == []
+
+
+def test_main_tolerates_a_non_object_info_json_left_on_disk(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    item = fb.MediaItem("9", "reel", "https://www.facebook.com/reel/9/")
+    fb.write_listing(out, "src", "https://www.facebook.com/example", [item])
+    (out / "9.mp4").write_bytes(b"done")
+    (out / "9.info.json").write_text("[1, 2, 3]")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item], []
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    [row] = on_disk["results"]
+    assert row["status"] == "ok"
+    assert row["title"] == ""
 
