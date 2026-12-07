@@ -380,6 +380,25 @@ def test_download_item_handles_missing_binary(tmp_path, monkeypatch):
     assert "no such file" in result["error"]
 
 
+def test_load_manifest_items_round_trips(tmp_path):
+    items = [
+        fb.MediaItem("2", "reel", "https://x/reel/2/", "tab"),
+        fb.MediaItem("1", "video", "https://x/videos/1/"),
+    ]
+    fb.write_listing(tmp_path, "src", "canonical", items)
+    loaded = fb.load_manifest_items(tmp_path / "manifest.json")
+    assert loaded == fb.sort_items(items)
+
+
+def test_load_manifest_items_tolerates_missing_optional_fields(tmp_path):
+    payload = {"items": [{"id": 7, "url": "https://x/reel/7/"}]}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+    assert fb.load_manifest_items(path) == [
+        fb.MediaItem("7", "video", "https://x/reel/7/")
+    ]
+
+
 # ---------------------------------------------------------------------------
 # main() integration (discovery mocked, download skipped)
 # ---------------------------------------------------------------------------
@@ -406,6 +425,39 @@ def test_main_list_only(tmp_path, monkeypatch):
         "https://www.facebook.com/reel/2/",
         "https://www.facebook.com/videos/1/",
     ]
+
+
+def test_main_from_manifest_skips_discovery(tmp_path, monkeypatch):
+    source = tmp_path / "source-manifest.json"
+    fb.write_listing(
+        tmp_path,
+        "src",
+        "https://www.facebook.com/example",
+        [fb.MediaItem("5", "reel", "https://www.facebook.com/reel/5/")],
+    )
+    source = tmp_path / "manifest.json"
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("discovery must not run with --from-manifest")
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", boom)
+
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--from-manifest",
+            str(source),
+            "--list-only",
+        ]
+    )
+
+    assert code == 0
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["total_discovered"] == 1
+    assert manifest["items"][0]["id"] == "5"
 
 
 def test_main_downloads_and_records_results(tmp_path, monkeypatch):

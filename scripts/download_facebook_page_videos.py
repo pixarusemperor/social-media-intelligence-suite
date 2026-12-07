@@ -460,6 +460,21 @@ async def discover_page_items(
 # ---------------------------------------------------------------------------
 
 
+def load_manifest_items(path: Path) -> list[MediaItem]:
+    """Read media items back from a manifest.json written by this tool."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    items = [
+        MediaItem(
+            id=str(row["id"]),
+            kind=row.get("kind", "video"),
+            url=row["url"],
+            source_tab=row.get("source_tab", ""),
+        )
+        for row in payload.get("items", [])
+    ]
+    return sort_items(items)
+
+
 def run_downloads(
     items: list[MediaItem],
     media_dir: Path,
@@ -511,6 +526,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default="",
         help=f"Output directory (default: {DEFAULT_OUTPUT_ROOT}/<page-slug>)",
+    )
+    parser.add_argument(
+        "--from-manifest",
+        default="",
+        help=(
+            "Reuse the items of an existing manifest.json instead of scrolling "
+            "the page again (useful to resume downloads)"
+        ),
     )
     parser.add_argument(
         "--max-scrolls", type=int, default=80, help="Max scroll steps per tab (default: 80)"
@@ -565,15 +588,22 @@ def main(argv: list[str] | None = None) -> int:
     log(f"[init] Input: {args.url} -> Canonical: {canonical}")
     log(f"[init] Output dir: {out_dir}")
 
-    items = asyncio.run(
-        discover_page_items(
-            canonical,
-            max_scrolls=args.max_scrolls,
-            stagnant_limit=args.stagnant_limit,
-            headed=args.headed,
+    items = (
+        load_manifest_items(Path(args.from_manifest))
+        if args.from_manifest
+        else asyncio.run(
+            discover_page_items(
+                canonical,
+                max_scrolls=args.max_scrolls,
+                stagnant_limit=args.stagnant_limit,
+                headed=args.headed,
+            )
         )
     )
-    log(f"[discover] Total unique videos & reels found: {len(items)}")
+    if args.from_manifest:
+        log(f"[discover] Reused {len(items)} items from {args.from_manifest}")
+    else:
+        log(f"[discover] Total unique videos & reels found: {len(items)}")
     manifest = write_listing(out_dir, args.url, canonical, items)
 
     if args.list_only:
