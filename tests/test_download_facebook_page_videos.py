@@ -256,14 +256,12 @@ def test_write_listing_handles_empty_items(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_build_yt_dlp_command_includes_archive_and_info_json(tmp_path):
+def test_build_yt_dlp_command_writes_info_json_without_download_archive(tmp_path):
     item = fb.MediaItem("42", "reel", "https://x/reel/42/")
-    cmd = fb.build_yt_dlp_command(
-        item, tmp_path, tmp_path / "downloaded.txt", cookies=tmp_path / "cookies.txt"
-    )
+    cmd = fb.build_yt_dlp_command(item, tmp_path, cookies=tmp_path / "cookies.txt")
     assert cmd[0] == "yt-dlp"
     assert cmd[-1] == "https://x/reel/42/"
-    assert cmd[cmd.index("--download-archive") + 1] == str(tmp_path / "downloaded.txt")
+    assert "--download-archive" not in cmd
     assert "--write-info-json" in cmd
     assert cmd[cmd.index("-o") + 1] == str(tmp_path / "%(id)s.%(ext)s")
     assert cmd[cmd.index("--cookies") + 1] == str(tmp_path / "cookies.txt")
@@ -271,7 +269,7 @@ def test_build_yt_dlp_command_includes_archive_and_info_json(tmp_path):
 
 def test_build_yt_dlp_command_without_cookies(tmp_path):
     cmd = fb.build_yt_dlp_command(
-        fb.MediaItem("42", "reel", "https://x/reel/42/"), tmp_path, tmp_path / "a.txt"
+        fb.MediaItem("42", "reel", "https://x/reel/42/"), tmp_path
     )
     assert "--cookies" not in cmd
 
@@ -314,7 +312,6 @@ def test_download_item_success(tmp_path, monkeypatch):
     result = fb.download_item(
         fb.MediaItem("42", "reel", "https://x/reel/42/"),
         media_dir,
-        tmp_path / "downloaded.txt",
     )
 
     assert result["status"] == "ok"
@@ -342,7 +339,6 @@ def test_download_item_retries_then_succeeds(tmp_path, monkeypatch):
     result = fb.download_item(
         fb.MediaItem("42", "reel", "https://x/reel/42/"),
         media_dir,
-        tmp_path / "downloaded.txt",
         retries=2,
     )
 
@@ -364,7 +360,6 @@ def test_download_item_reports_failure(tmp_path, monkeypatch):
     result = fb.download_item(
         fb.MediaItem("42", "reel", "https://x/reel/42/"),
         media_dir,
-        tmp_path / "downloaded.txt",
         retries=1,
     )
 
@@ -385,7 +380,6 @@ def test_download_item_success_when_file_exists_despite_nonzero_exit(tmp_path, m
     result = fb.download_item(
         fb.MediaItem("42", "reel", "https://x/reel/42/"),
         media_dir,
-        tmp_path / "downloaded.txt",
         retries=1,
     )
     assert result["status"] == "ok"
@@ -399,7 +393,6 @@ def test_download_item_handles_missing_binary(tmp_path, monkeypatch):
     result = fb.download_item(
         fb.MediaItem("42", "reel", "https://x/reel/42/"),
         tmp_path / "media",
-        tmp_path / "downloaded.txt",
         retries=1,
     )
     assert result["status"] == "failed"
@@ -422,6 +415,30 @@ def test_load_manifest_items_tolerates_missing_optional_fields(tmp_path):
     path.write_text(json.dumps(payload))
     assert fb.load_manifest_items(path) == [
         fb.MediaItem("7", "video", "https://x/reel/7/")
+    ]
+
+
+def test_load_manifest_items_returns_nothing_for_missing_or_corrupt_input(tmp_path):
+    assert fb.load_manifest_items(tmp_path / "absent.json") == []
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json")
+    assert fb.load_manifest_items(corrupt) == []
+    assert fb.load_manifest_items(tmp_path) == []
+
+
+def test_load_manifest_items_skips_rows_without_an_id_or_url(tmp_path):
+    payload = {
+        "items": [
+            {"id": 2, "url": "https://x/reel/2/", "kind": "reel"},
+            {"url": "https://x/reel/3/"},
+            {"id": 4},
+            "not-a-row",
+        ]
+    }
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+    assert fb.load_manifest_items(path) == [
+        fb.MediaItem("2", "reel", "https://x/reel/2/")
     ]
 
 
@@ -504,7 +521,7 @@ def test_main_downloads_and_records_results(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
         return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
 
-    def fake_download(item, media_dir, archive_file, **kwargs):
+    def fake_download(item, media_dir, **kwargs):
         (media_dir / f"{item.id}.mp4").write_bytes(b"ten bytes!")
         (media_dir / f"{item.id}.info.json").write_text(
             json.dumps({"title": "t", "duration": 1, "view_count": 2})
@@ -528,7 +545,7 @@ def test_main_returns_failure_when_a_download_fails(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
         return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
 
-    def fake_download(item, media_dir, archive_file, **kwargs):
+    def fake_download(item, media_dir, **kwargs):
         return {
             **fb.asdict(item),
             "status": "failed",
@@ -558,7 +575,7 @@ def test_main_forwards_timeout_to_download_item(tmp_path, monkeypatch):
 
     seen = {}
 
-    def fake_download(item, media_dir, archive_file, **kwargs):
+    def fake_download(item, media_dir, **kwargs):
         seen.update(kwargs)
         (media_dir / f"{item.id}.mp4").write_bytes(b"done")
         return _ok_row(item, media_dir)
@@ -592,6 +609,30 @@ def test_main_fails_without_listing_when_discovery_finds_nothing(tmp_path, monke
     code = fb.main(["https://www.facebook.com/watch?v=123", "--out-dir", str(out)])
 
     assert code != 0
+    assert not (out / "manifest.json").exists()
+    assert not (out / "urls.txt").exists()
+
+
+def test_main_rejects_an_unloadable_from_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("discovery must not run with --from-manifest")
+
+    monkeypatch.setattr(fb, "discover_page_items", boom)
+
+    out = tmp_path / "out"
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(out),
+            "--from-manifest",
+            str(tmp_path / "missing.json"),
+        ]
+    )
+
+    assert code == 2
     assert not (out / "manifest.json").exists()
     assert not (out / "urls.txt").exists()
 
@@ -653,7 +694,7 @@ def test_main_resume_limit_targets_undownloaded_items(tmp_path, monkeypatch):
 
     downloaded = []
 
-    def fake_download(item, media_dir, archive_file, **kwargs):
+    def fake_download(item, media_dir, **kwargs):
         downloaded.append(item.id)
         (media_dir / f"{item.id}.mp4").write_bytes(b"new")
         return _ok_row(item, media_dir)

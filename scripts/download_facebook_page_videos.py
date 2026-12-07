@@ -12,8 +12,8 @@ Pipeline:
 1. Resolve /share/... short links to the canonical page URL (curl redirect).
 2. Scroll /videos and /reels in headless Chromium until no new links appear.
 3. Write urls.txt + manifest.json (one entry per unique video/reel ID).
-4. Download .mp4 + .info.json per item via yt-dlp, resumable through
-   --download-archive, with a bounded retry per item.
+4. Download .mp4 + .info.json per item via yt-dlp, resumable through the
+   media files already on disk, with a bounded retry per item.
 5. Record per-item results back into manifest.json.
 
 Usage:
@@ -288,7 +288,6 @@ def write_listing(
 def build_yt_dlp_command(
     item: MediaItem,
     media_dir: Path,
-    archive_file: Path,
     yt_dlp_bin: str = "yt-dlp",
     cookies: Path | None = None,
     video_format: str = DEFAULT_FORMAT,
@@ -303,8 +302,6 @@ def build_yt_dlp_command(
         "3",
         "--fragment-retries",
         "3",
-        "--download-archive",
-        str(archive_file),
         "-f",
         video_format,
         "--merge-output-format",
@@ -362,7 +359,6 @@ def completed_result(item: MediaItem, media_file: Path, attempts: int = 1) -> di
 def download_item(
     item: MediaItem,
     media_dir: Path,
-    archive_file: Path,
     *,
     yt_dlp_bin: str = "yt-dlp",
     cookies: Path | None = None,
@@ -373,7 +369,7 @@ def download_item(
     """Download one item with yt-dlp, retrying transient failures."""
     media_dir.mkdir(parents=True, exist_ok=True)
     command = build_yt_dlp_command(
-        item, media_dir, archive_file, yt_dlp_bin, cookies, video_format
+        item, media_dir, yt_dlp_bin, cookies, video_format
     )
     last_error = ""
     attempts = 0
@@ -553,24 +549,37 @@ def read_manifest(path: Path) -> dict:
 
 
 def load_manifest_items(path: Path) -> list[MediaItem]:
-    """Read media items back from a manifest.json written by this tool."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    items = [
-        MediaItem(
-            id=str(row["id"]),
-            kind=row.get("kind", "video"),
-            url=row["url"],
-            source_tab=row.get("source_tab", ""),
+    """Read media items back from a manifest.json written by this tool.
+
+    A missing, unreadable, or malformed manifest yields no items rather than an
+    exception; rows without an id or url are skipped.
+    """
+    payload = read_manifest(path)
+    rows = payload.get("items")
+    if not isinstance(rows, list):
+        return []
+    items: list[MediaItem] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        media_id = row.get("id")
+        url = row.get("url")
+        if media_id in (None, "") or not url:
+            continue
+        items.append(
+            MediaItem(
+                id=str(media_id),
+                kind=row.get("kind") or "video",
+                url=url,
+                source_tab=row.get("source_tab") or "",
+            )
         )
-        for row in payload.get("items", [])
-    ]
     return sort_items(items)
 
 
 def run_downloads(
     items: list[MediaItem],
     media_dir: Path,
-    archive_file: Path,
     *,
     workers: int,
     yt_dlp_bin: str,
@@ -587,7 +596,6 @@ def run_downloads(
                 download_item,
                 item,
                 media_dir,
-                archive_file,
                 yt_dlp_bin=yt_dlp_bin,
                 cookies=cookies,
                 video_format=video_format,
@@ -708,11 +716,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         log(f"[discover] Total unique videos & reels found: {len(items)}")
     if not items:
-        log(
-            f"[error] No videos or reels found for {canonical}. Use the page root URL "
-            "(a /videos, /reels, or single-video URL is not a page) and make sure "
-            "Facebook served the page instead of a login or blocked page."
-        )
+        if args.from_manifest:
+            log(
+                f"[error] No loadable items in {args.from_manifest}. Expected a "
+                "manifest.json written by this tool with an 'items' list."
+            )
+        else:
+            log(
+                f"[error] No videos or reels found for {canonical}. Use the page "
+                "root URL (a /videos, /reels, or single-video URL is not a page) and "
+                "make sure Facebook served the page instead of a login or blocked page."
+            )
         return 2
     manifest = write_listing(out_dir, args.url, canonical, items)
     record_results(
@@ -728,11 +742,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pending = [item for item in items if find_media_file(media_dir, item.id) is None]
     targets = pending[: args.limit] if args.limit > 0 else pending
-    archive_file = out_dir / "downloaded.txt"
     results = run_downloads(
         targets,
         media_dir,
-        archive_file,
         workers=max(1, args.workers),
         yt_dlp_bin=args.yt_dlp,
         cookies=cookies,
