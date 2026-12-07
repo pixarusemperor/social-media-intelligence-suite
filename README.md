@@ -19,7 +19,9 @@ An enterprise-grade, $0.00-budget social media intelligence, data extraction, an
   - [3. YouTube Free Transcript Extraction Engine](#3-youtube-free-transcript-extraction-engine)
   - [4. Facebook Public Page Scraping (Posts, 123 Images, Comments)](#4-facebook-public-page-scraping-posts-123-images-comments)
   - [5. Facebook Reels Reach-Sorting & HD Video Downloader](#5-facebook-reels-reach-sorting--hd-video-downloader)
-  - [6. 50 Social Media Extraction Alternatives & Decision Matrix](#6-50-social-media-extraction-alternatives--decision-matrix)
+  - [6. Facebook Video & Reel Transcript Extraction Engine (3-Tier High-Accuracy)](#6-facebook-video--reel-transcript-extraction-engine-3-tier-high-accuracy)
+  - [7. Facebook Page Videos & Reels Full Archive (Zero Apify)](#7-facebook-page-videos--reels-full-archive-zero-apify)
+  - [8. 50 Social Media Extraction Alternatives & Decision Matrix](#8-50-social-media-extraction-alternatives--decision-matrix)
 - [Repository Structure](#-repository-structure)
 - [Quickstart & Installation](#-quickstart--installation)
 - [CLI Reproduction Commands](#-cli-reproduction-commands)
@@ -77,7 +79,7 @@ Commercial scraping proxies charge between **$2.50 to $15.00 per GB**, which qui
 1. **Tor SOCKS5 Daemon (`127.0.0.1:9050`):** Provides unmetered, dynamic IP rotation that circumvents IP-level rate-limiting and datacenter subnet bans without costing a dime.
 2. **Privoxy HTTP Forwarder (`127.0.0.1:8118`):** Bridges tools requiring standard HTTP/HTTPS proxies to Tor's SOCKS5 interface.
 3. **`curl_cffi` TLS Impersonation:** Simulates exact Chrome 120/124 TLS fingerprints (ciphers, extensions, elliptic curves, and HTTP/2 settings) to bypass Cloudflare and Akamai bot management systems.
-4. **Protobuf & SSR Stream Extraction:** Interacts directly with internal platform APIs (YouTube InnerTube and Facebook Relay SSR streams) rather than relying on heavy headless browsers.
+4. **Protobuf & SSR Stream Extraction:** Interacts directly with internal platform APIs (YouTube InnerTube and Facebook Relay SSR streams) rather than relying on heavy headless browsers. The one exception is the full-page video/reel lister (§7), which scrolls the rendered `/videos` and `/reels` tabs in headless Chromium purely to enumerate media links before handing them to `yt-dlp`.
 
 ---
 
@@ -155,7 +157,16 @@ Commercial scraping proxies charge between **$2.50 to $15.00 per GB**, which qui
 - **Data Location:** [`facebook/transcripts/`](facebook/transcripts/)
 - **Reference Documentation:** [`docs/FACEBOOK_TRANSCRIPT_EXTRACTION.md`](docs/FACEBOOK_TRANSCRIPT_EXTRACTION.md).
 
-### 7. 50 Social Media Extraction Alternatives & Decision Matrix
+### 7. Facebook Page Videos & Reels Full Archive (Zero Apify)
+- **Script:** [`scripts/download_facebook_page_videos.py`](scripts/download_facebook_page_videos.py)
+- **What it does:**
+  - Resolves `/share/...` short links to the canonical page, then scrolls the rendered `/videos` and `/reels` tabs in headless Playwright Chromium until the feed stops growing.
+  - Deduplicates media IDs and writes `urls.txt` + `manifest.json`, then downloads **every** listed video/reel concurrently with `yt-dlp` (default `best[ext=mp4]/best`) — no Apify token, Actor, or credit anywhere in the pipeline.
+  - Resumable: media files already on disk are skipped, `--from-manifest` rescrolls nothing, and per-item results are recorded back into `manifest.json`.
+  - Refuses to overwrite a listing when a tab fails to load (login wall, navigation error) and reports the run as partial instead.
+- **Reference Documentation:** the script's module docstring (pipeline, flags, required binaries).
+
+### 8. 50 Social Media Extraction Alternatives & Decision Matrix
 - A comprehensive evaluation matrix covering 50 alternative ways to extract social media data (Facebook, TikTok, Instagram, YouTube, Reddit, X/Twitter, etc.) without Apify or paid proxies.
 - Evaluated and ranked on a 100-point scale across 5 criteria:
   1. Reliability & Stability (25 pts)
@@ -190,6 +201,7 @@ Commercial scraping proxies charge between **$2.50 to $15.00 per GB**, which qui
 │   └── YOUTUBE_TRANSCRIPTS_EXTRACTION.md      # YouTube InnerTube transcript extraction guide
 │
 ├── scripts/                                   # Production-Ready CLI Extraction Engines
+│   ├── download_facebook_page_videos.py       # Facebook page videos+reels full lister & concurrent yt-dlp downloader
 │   ├── download_facebook_reels.py             # Facebook Reels reach discovery & HD video downloader
 │   ├── download_videos.py                     # YouTube livestream unmetered downloader
 │   ├── extract_facebook_posts.py              # Facebook page posts, high-res images & comments
@@ -262,6 +274,9 @@ cd social-media-intelligence-suite
 
 # Install Python requirements
 pip install -r requirements.txt
+
+# Headless-browser discovery (Facebook full-page video/reel lister) needs Chromium:
+playwright install chromium
 ```
 
 ### 3. Start Unmetered Proxy Bridge (Optional but Recommended)
@@ -310,6 +325,26 @@ python3 scripts/download_facebook_reels.py \
   --page-url "https://www.facebook.com/cnicsarl/?locale=fr_FR" \
   --top-n 5 \
   --output-dir "facebook/cnicsarl/reels"
+```
+
+### Download Every Video & Reel of a Facebook Page (Zero Apify)
+```bash
+# List all /videos and /reels of the page, then download every item with yt-dlp
+python3 scripts/download_facebook_page_videos.py \
+  "https://www.facebook.com/share/1GGaUUuc87/" \
+  --out-dir "facebook/santebio237officiel"
+
+# Listing only, no video bytes (writes urls.txt + manifest.json)
+python3 scripts/download_facebook_page_videos.py \
+  "https://www.facebook.com/share/1GGaUUuc87/" \
+  --out-dir "facebook/santebio237officiel" \
+  --list-only
+
+# Resume downloads from an existing manifest without scrolling the page again
+python3 scripts/download_facebook_page_videos.py \
+  "https://www.facebook.com/share/1GGaUUuc87/" \
+  --out-dir "facebook/santebio237officiel" \
+  --from-manifest "facebook/santebio237officiel/manifest.json"
 ```
 
 ### Extract Facebook Video & Reel Transcripts (3-Tier High-Accuracy)
