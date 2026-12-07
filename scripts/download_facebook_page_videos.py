@@ -56,6 +56,7 @@ MODAL_CLOSE_SELECTORS = [
     'div[aria-label="Fermer"] [role="button"]',
 ]
 DEFAULT_FORMAT = "best[ext=mp4]/best"
+TAB_PATH_SEGMENTS = {"videos", "reels", "reels_tab"}
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,8 @@ def canonicalize_page_url(url: str) -> str:
     """Strip share/query noise and keep the canonical page path.
 
     ``profile.php?id=...`` pages keep their id parameter because the id is the
-    page identity; every other page keeps only scheme, host, and path.
+    page identity; a trailing tab or media segment (``/videos``, ``/reels``,
+    ``/videos/<id>``) is dropped so the page root is what remains.
     """
     parsed = urlparse(url.strip())
     scheme = parsed.scheme or "https"
@@ -95,7 +97,11 @@ def canonicalize_page_url(url: str) -> str:
         ids = parse_qs(parsed.query).get("id")
         if ids:
             return f"{scheme}://{host}/profile.php?id={ids[0]}"
-    return f"{scheme}://{host}{path}"
+    segments = [segment for segment in path.split("/") if segment]
+    if len(segments) > 1 and segments[1] in TAB_PATH_SEGMENTS:
+        segments = segments[:1]
+    page_path = "/" + "/".join(segments) if segments else ""
+    return f"{scheme}://{host}{page_path}"
 
 
 def resolve_page_url(url: str, curl_bin: str = "curl", timeout: int = 15) -> str:
@@ -209,14 +215,51 @@ def sort_items(items: list[MediaItem]) -> list[MediaItem]:
     return sorted(items, key=key)
 
 
-def build_manifest(source_url: str, canonical_url: str, items: list[MediaItem]) -> dict:
-    return {
+def sort_results(results: list[dict]) -> list[dict]:
+    """Newest first, mirroring :func:`sort_items`."""
+
+    def key(result: dict) -> tuple[int, int, str]:
+        media_id = str(result.get("id", ""))
+        if media_id.isdigit():
+            return (0, -int(media_id), "")
+        return (1, 0, media_id)
+
+    return sorted(results, key=key)
+
+
+def merge_results(prior: dict[str, dict], current: list[dict]) -> list[dict]:
+    """Overlay this run's results on the previously recorded ones."""
+    merged = dict(prior)
+    for result in current:
+        merged[str(result["id"])] = result
+    return sort_results(list(merged.values()))
+
+
+def record_results(manifest: dict, results: list[dict]) -> dict:
+    ok_count = sum(1 for result in results if result.get("status") == "ok")
+    manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["ok_count"] = ok_count
+    manifest["failed_count"] = len(results) - ok_count
+    manifest["results"] = results
+    return manifest
+
+
+def build_manifest(
+    source_url: str,
+    canonical_url: str,
+    items: list[MediaItem],
+    results: list[dict] | None = None,
+) -> dict:
+    manifest = {
         "source_url": source_url,
         "canonical_url": canonical_url,
         "discovered_at": datetime.now(timezone.utc).isoformat(),
         "total_discovered": len(items),
         "items": [asdict(item) for item in items],
     }
+    if results:
+        record_results(manifest, results)
+    return manifest
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -226,13 +269,18 @@ def write_json_atomic(path: Path, payload: dict) -> None:
 
 
 def write_listing(
-    out_dir: Path, source_url: str, canonical_url: str, items: list[MediaItem]
+    out_dir: Path,
+    source_url: str,
+    canonical_url: str,
+    items: list[MediaItem],
+    *,
+    results: list[dict] | None = None,
 ) -> dict:
     """Write urls.txt + manifest.json and return the manifest."""
     out_dir.mkdir(parents=True, exist_ok=True)
     urls = "\n".join(item.url for item in items)
     (out_dir / "urls.txt").write_text(urls + ("\n" if urls else ""), encoding="utf-8")
-    manifest = build_manifest(source_url, canonical_url, items)
+    manifest = build_manifest(source_url, canonical_url, items, results)
     write_json_atomic(out_dir / "manifest.json", manifest)
     return manifest
 
@@ -391,33 +439,38 @@ async def scrape_tab(
     except Exception as exc:  # navigation errors are non-fatal; scrape what loaded
         log(f"[discover] Warning loading {tab_url}: {exc}")
 
-    await page.wait_for_timeout(3500)
-    await dismiss_modals(page)
-
     stagnant = 0
-    for step in range(max_scrolls):
-        hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
-        added = 0
-        for href in hrefs:
-            item = extract_id_and_kind(href)
-            if item is not None and merge_item(found, replace(item, source_tab=tab_url)):
-                added += 1
+    try:
+        await page.wait_for_timeout(3500)
+        await dismiss_modals(page)
+        for step in range(max_scrolls):
+            hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
+            added = 0
+            for href in hrefs:
+                item = extract_id_and_kind(href)
+                if item is not None and merge_item(found, replace(item, source_tab=tab_url)):
+                    added += 1
 
-        stagnant = 0 if added else stagnant + 1
-        if step % 5 == 0 or added:
-            log(
-                f"[discover] {tab_url} step={step} total={len(found)} "
-                f"(+{added}, stagnant={stagnant}/{stagnant_limit})"
-            )
-        if stagnant >= stagnant_limit:
-            break
+            stagnant = 0 if added else stagnant + 1
+            if step % 5 == 0 or added:
+                log(
+                    f"[discover] {tab_url} step={step} total={len(found)} "
+                    f"(+{added}, stagnant={stagnant}/{stagnant_limit})"
+                )
+            if stagnant >= stagnant_limit:
+                break
 
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(scroll_pause_ms)
-        if step % 4 == 0:
-            await dismiss_modals(page)
-
-    await page.close()
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await page.wait_for_timeout(scroll_pause_ms)
+            if step % 4 == 0:
+                await dismiss_modals(page)
+    except Exception as exc:
+        log(f"[discover] Warning scraping {tab_url} after {len(found)} items: {exc}")
+    finally:
+        try:
+            await page.close()
+        except Exception as exc:
+            log(f"[discover] Warning closing {tab_url}: {exc}")
     return found
 
 
@@ -460,6 +513,19 @@ async def discover_page_items(
 # ---------------------------------------------------------------------------
 
 
+def load_prior_results(path: Path) -> dict[str, dict]:
+    """Read the per-item download results of an earlier run, keyed by media id."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    prior: dict[str, dict] = {}
+    for row in payload.get("results") or []:
+        if isinstance(row, dict) and row.get("id") is not None:
+            prior[str(row["id"])] = row
+    return prior
+
+
 def load_manifest_items(path: Path) -> list[MediaItem]:
     """Read media items back from a manifest.json written by this tool."""
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -484,6 +550,7 @@ def run_downloads(
     yt_dlp_bin: str,
     cookies: Path | None,
     video_format: str,
+    timeout: int,
     retries: int,
 ) -> list[dict]:
     results: list[dict] = []
@@ -498,6 +565,7 @@ def run_downloads(
                 yt_dlp_bin=yt_dlp_bin,
                 cookies=cookies,
                 video_format=video_format,
+                timeout=timeout,
                 retries=retries,
             ): item
             for item in items
@@ -548,7 +616,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--workers", type=int, default=4, help="Concurrent yt-dlp downloads (default: 4)"
     )
     parser.add_argument(
-        "--limit", type=int, default=0, help="Optional cap on items to download"
+        "--limit",
+        type=int,
+        default=0,
+        help=(
+            "Optional cap on items downloaded in this run "
+            "(items whose media file already exists are skipped)"
+        ),
     )
     parser.add_argument(
         "--list-only", action="store_true", help="Only list media; skip downloading"
@@ -584,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
     media_dir = out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     cookies = Path(args.cookies) if args.cookies else None
+    manifest_path = out_dir / "manifest.json"
+    prior_results = load_prior_results(manifest_path)
 
     log(f"[init] Input: {args.url} -> Canonical: {canonical}")
     log(f"[init] Output dir: {out_dir}")
@@ -604,13 +680,27 @@ def main(argv: list[str] | None = None) -> int:
         log(f"[discover] Reused {len(items)} items from {args.from_manifest}")
     else:
         log(f"[discover] Total unique videos & reels found: {len(items)}")
-    manifest = write_listing(out_dir, args.url, canonical, items)
+    if not items:
+        log(
+            f"[error] No videos or reels found for {canonical}. Use the page root URL "
+            "(a /videos, /reels, or single-video URL is not a page) and make sure "
+            "Facebook served the page instead of a login or blocked page."
+        )
+        return 2
+    manifest = write_listing(
+        out_dir,
+        args.url,
+        canonical,
+        items,
+        results=list(prior_results.values()) or None,
+    )
 
     if args.list_only:
-        log(f"[done] List-only mode. Saved {out_dir / 'urls.txt'} and {out_dir / 'manifest.json'}")
+        log(f"[done] List-only mode. Saved {out_dir / 'urls.txt'} and {manifest_path}")
         return 0
 
-    targets = items[: args.limit] if args.limit > 0 else items
+    pending = [item for item in items if find_media_file(media_dir, item.id) is None]
+    targets = pending[: args.limit] if args.limit > 0 else pending
     archive_file = out_dir / "downloaded.txt"
     results = run_downloads(
         targets,
@@ -620,20 +710,17 @@ def main(argv: list[str] | None = None) -> int:
         yt_dlp_bin=args.yt_dlp,
         cookies=cookies,
         video_format=args.video_format,
+        timeout=args.timeout,
         retries=args.retries,
     )
 
-    manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
-    manifest["ok_count"] = sum(1 for result in results if result["status"] == "ok")
-    manifest["failed_count"] = sum(1 for result in results if result["status"] != "ok")
-    manifest["results"] = sorted(
-        results, key=lambda result: (0, -int(result["id"])) if result["id"].isdigit() else (1, 0)
-    )
-    write_json_atomic(out_dir / "manifest.json", manifest)
+    record_results(manifest, merge_results(prior_results, results))
+    write_json_atomic(manifest_path, manifest)
 
     log(
-        f"[done] Downloaded {manifest['ok_count']}/{len(targets)} "
-        f"(failed={manifest['failed_count']}). Manifest: {out_dir / 'manifest.json'}"
+        f"[done] Collection: {manifest['ok_count']}/{manifest['total_discovered']} downloaded "
+        f"(failed={manifest['failed_count']}); this run targeted {len(targets)} item(s). "
+        f"Manifest: {manifest_path}"
     )
     return 0 if manifest["failed_count"] == 0 else 1
 

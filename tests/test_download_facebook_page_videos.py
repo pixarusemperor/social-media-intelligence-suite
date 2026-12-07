@@ -3,6 +3,7 @@
 Everything here is hermetic: no network, no browser, no yt-dlp process.
 """
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -39,6 +40,31 @@ import download_facebook_page_videos as fb
     ],
 )
 def test_canonicalize_page_url(raw, expected):
+    assert fb.canonicalize_page_url(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://www.facebook.com/santebio237officiel/videos",
+            "https://www.facebook.com/santebio237officiel",
+        ),
+        (
+            "https://www.facebook.com/santebio237officiel/reels/",
+            "https://www.facebook.com/santebio237officiel",
+        ),
+        (
+            "https://www.facebook.com/santebio237officiel/videos/257585767070565/",
+            "https://www.facebook.com/santebio237officiel",
+        ),
+        (
+            "https://www.facebook.com/profile.php?id=42&sk=reels_tab",
+            "https://www.facebook.com/profile.php?id=42",
+        ),
+    ],
+)
+def test_canonicalize_page_url_strips_tab_and_media_paths(raw, expected):
     assert fb.canonicalize_page_url(raw) == expected
 
 
@@ -404,6 +430,20 @@ def test_load_manifest_items_tolerates_missing_optional_fields(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _ok_row(item, media_dir):
+    return {
+        **fb.asdict(item),
+        "status": "ok",
+        "file": str(media_dir / f"{item.id}.mp4"),
+        "size_bytes": 4,
+        "title": "",
+        "duration": None,
+        "view_count": None,
+        "attempts": 1,
+        "error": "",
+    }
+
+
 def test_main_list_only(tmp_path, monkeypatch):
     async def fake_discover(canonical_url, **kwargs):
         assert canonical_url == "https://www.facebook.com/santebio237officiel"
@@ -516,3 +556,190 @@ def test_main_returns_failure_when_a_download_fails(tmp_path, monkeypatch):
     assert code == 1
     manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert manifest["failed_count"] == 1
+
+
+def test_main_forwards_timeout_to_download_item(tmp_path, monkeypatch):
+    async def fake_discover(canonical_url, **kwargs):
+        return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
+
+    seen = {}
+
+    def fake_download(item, media_dir, archive_file, **kwargs):
+        seen.update(kwargs)
+        return _ok_row(item, media_dir)
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--timeout",
+            "60",
+        ]
+    )
+
+    assert code == 0
+    assert seen["timeout"] == 60
+
+
+def test_main_fails_without_listing_when_discovery_finds_nothing(tmp_path, monkeypatch):
+    async def empty_discover(canonical_url, **kwargs):
+        return []
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/watch")
+    monkeypatch.setattr(fb, "discover_page_items", empty_discover)
+
+    out = tmp_path / "out"
+    code = fb.main(["https://www.facebook.com/watch?v=123", "--out-dir", str(out)])
+
+    assert code != 0
+    assert not (out / "manifest.json").exists()
+    assert not (out / "urls.txt").exists()
+
+
+def test_main_resume_preserves_prior_results_and_skips_downloaded(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    items = [
+        fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/"),
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+    ]
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", items)
+    manifest["results"] = [_ok_row(item, out) for item in items]
+    manifest["ok_count"] = 2
+    manifest["failed_count"] = 0
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    for item in items:
+        (out / f"{item.id}.mp4").write_bytes(b"done")
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("discovery must not run with --from-manifest")
+
+    def never_download(*args, **kwargs):
+        raise AssertionError("already-downloaded items must not be re-targeted")
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", boom)
+    monkeypatch.setattr(fb, "download_item", never_download)
+
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(out),
+            "--from-manifest",
+            str(out / "manifest.json"),
+        ]
+    )
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert sorted(row["id"] for row in on_disk["results"]) == ["2", "3"]
+    assert on_disk["ok_count"] == 2
+    assert on_disk["failed_count"] == 0
+
+
+def test_main_resume_limit_targets_undownloaded_items(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    items = [
+        fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/"),
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+        fb.MediaItem("1", "reel", "https://www.facebook.com/reel/1/"),
+    ]
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", items)
+    manifest["results"] = [_ok_row(items[0], out)]
+    manifest["ok_count"] = 1
+    manifest["failed_count"] = 0
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    (out / "3.mp4").write_bytes(b"done")
+
+    downloaded = []
+
+    def fake_download(item, media_dir, archive_file, **kwargs):
+        downloaded.append(item.id)
+        (media_dir / f"{item.id}.mp4").write_bytes(b"new")
+        return _ok_row(item, media_dir)
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(out),
+            "--from-manifest",
+            str(out / "manifest.json"),
+            "--limit",
+            "1",
+        ]
+    )
+
+    assert downloaded == ["2"]
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert sorted(row["id"] for row in on_disk["results"]) == ["2", "3"]
+    assert on_disk["ok_count"] == 2
+
+
+class _FakePage:
+    def __init__(self, href_batches, fail_on_eval_call=None):
+        self.href_batches = list(href_batches)
+        self.fail_on_eval_call = fail_on_eval_call
+        self.eval_calls = 0
+        self.closed = False
+
+    async def route(self, pattern, handler):
+        self.route_pattern = pattern
+
+    async def goto(self, url, **kwargs):
+        self.goto_url = url
+
+    async def wait_for_timeout(self, milliseconds):
+        return None
+
+    async def eval_on_selector_all(self, selector, script):
+        self.eval_calls += 1
+        if self.fail_on_eval_call == self.eval_calls:
+            raise RuntimeError("Execution context was destroyed")
+        return self.href_batches.pop(0) if self.href_batches else []
+
+    async def evaluate(self, script):
+        return None
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeContext:
+    def __init__(self, page):
+        self.page = page
+
+    async def new_page(self):
+        return self.page
+
+
+def test_scrape_tab_keeps_collected_items_when_page_errors(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    page = _FakePage(
+        [["https://www.facebook.com/reel/42/"]], fail_on_eval_call=2
+    )
+
+    found = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/videos",
+            max_scrolls=5,
+            stagnant_limit=1,
+        )
+    )
+
+    assert list(found) == ["42"]
+    assert page.closed
+
