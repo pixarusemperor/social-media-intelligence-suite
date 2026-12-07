@@ -896,6 +896,69 @@ def test_main_keeps_the_download_time_when_nothing_is_left_to_download(
     assert on_disk["ok_count"] == 1
 
 
+@pytest.mark.parametrize(
+    "prior_results",
+    [["oops"], {"9": {"id": "9"}}, "nope", 7],
+    ids=["string-entry", "object-container", "string-container", "number-container"],
+)
+def test_main_ignores_malformed_prior_results(tmp_path, monkeypatch, prior_results):
+    out = tmp_path / "out"
+    item = fb.MediaItem("9", "reel", "https://www.facebook.com/reel/9/")
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", [item])
+    manifest["results"] = prior_results
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    (out / "9.mp4").write_bytes(b"done")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert [row["id"] for row in on_disk["results"]] == ["9"]
+    assert on_disk["results"][0]["status"] == "ok"
+    assert on_disk["ok_count"] == 1
+
+
+def test_main_coerces_a_non_numeric_prior_attempt_count(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    item = fb.MediaItem("9", "reel", "https://www.facebook.com/reel/9/")
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", [item])
+    manifest["results"] = [
+        {
+            **fb.asdict(item),
+            "status": "failed",
+            "file": None,
+            "size_bytes": 0,
+            "attempts": "many",
+            "error": "timed out",
+        }
+    ]
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    (out / "9.mp4").write_bytes(b"done")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    [row] = on_disk["results"]
+    assert row["status"] == "ok"
+    assert row["attempts"] == 0
+
+
 class _FakePage:
     def __init__(self, href_batches, fail_on_eval_call=None):
         self.href_batches = list(href_batches)

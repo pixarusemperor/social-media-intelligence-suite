@@ -227,9 +227,13 @@ def sort_results(results: list[dict]) -> list[dict]:
     return sorted(results, key=key)
 
 
-def index_results(results: list[dict]) -> dict[str, dict]:
-    """Key result rows by media id."""
-    return {str(row["id"]): row for row in results if row.get("id") is not None}
+def index_results(results: list) -> dict[str, dict]:
+    """Key well-formed result rows by media id, skipping malformed entries."""
+    return {
+        str(row["id"]): row
+        for row in results
+        if isinstance(row, dict) and row.get("id") is not None
+    }
 
 
 def record_results(
@@ -418,7 +422,12 @@ def reconcile_results(
         row = latest.get(item.id)
         media_file = find_media_file(media_dir, item.id)
         if media_file is not None:
-            attempts = int(row.get("attempts") or 0) if row else 0
+            attempts = 0
+            if row is not None:
+                try:
+                    attempts = int(row.get("attempts") or 0)
+                except (TypeError, ValueError):
+                    attempts = 0
             rows.append(completed_result(item, media_file, attempts))
         elif row is not None and row.get("status") != "ok":
             rows.append({**row, **asdict(item)})
@@ -694,7 +703,8 @@ def main(argv: list[str] | None = None) -> int:
     cookies = Path(args.cookies) if args.cookies else None
     manifest_path = out_dir / "manifest.json"
     prior_manifest = read_manifest(manifest_path)
-    prior_results = index_results(prior_manifest.get("results") or [])
+    prior_rows = prior_manifest.get("results")
+    prior_results = index_results(prior_rows if isinstance(prior_rows, list) else [])
 
     log(f"[init] Input: {args.url} -> Canonical: {canonical}")
     log(f"[init] Output dir: {out_dir}")
