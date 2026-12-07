@@ -8,6 +8,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import playwright.async_api
 import pytest
 
 import download_facebook_page_videos as fb
@@ -1046,6 +1047,83 @@ class _FakeContext:
         return self.page
 
 
+class _SequenceContext:
+    def __init__(self, pages):
+        self.pages = list(pages)
+
+    async def new_page(self):
+        return self.pages.pop(0)
+
+
+class _FakeBrowser:
+    def __init__(self, context):
+        self.context = context
+        self.closed = False
+
+    async def new_context(self, **kwargs):
+        return self.context
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeChromium:
+    def __init__(self, browser):
+        self.browser = browser
+
+    async def launch(self, **kwargs):
+        return self.browser
+
+
+class _FakePlaywright:
+    def __init__(self, browser):
+        self.chromium = _FakeChromium(browser)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+
+def _install_fake_playwright(monkeypatch, pages):
+    browser = _FakeBrowser(_SequenceContext(pages))
+    monkeypatch.setattr(
+        playwright.async_api, "async_playwright", lambda: _FakePlaywright(browser)
+    )
+    return browser
+
+
+def test_discover_page_items_flags_a_zero_item_tab_only_with_prior_evidence(
+    monkeypatch,
+):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    canonical = "https://www.facebook.com/example"
+
+    def discover(prior_tabs):
+        _install_fake_playwright(
+            monkeypatch,
+            [
+                _FakePage([["https://www.facebook.com/reel/1/"]]),
+                _FakePage([]),
+            ],
+        )
+        return asyncio.run(
+            fb.discover_page_items(canonical, prior_source_tabs=prior_tabs)
+        )
+
+    items, failed_tabs = discover(frozenset())
+    assert [item.id for item in items] == ["1"]
+    assert failed_tabs == []
+
+    items, failed_tabs = discover({f"{canonical}/reels"})
+    assert [item.id for item in items] == ["1"]
+    assert failed_tabs == [f"{canonical}/reels"]
+
+
 def test_scrape_tab_keeps_collected_items_when_page_errors(monkeypatch):
     async def no_modals(page):
         return None
@@ -1110,6 +1188,97 @@ def test_scrape_tab_reports_success_after_a_clean_scroll(monkeypatch):
     assert not failed
 
 
+def test_scrape_tab_treats_a_zero_item_tab_as_failed_when_prior_items_exist(
+    monkeypatch,
+):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    page = _FakePage([])
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/reels",
+            max_scrolls=5,
+            stagnant_limit=1,
+            prior_has_items=True,
+        )
+    )
+
+    assert found == {}
+    assert failed
+
+
+def test_scrape_tab_accepts_a_zero_item_tab_without_prior_items(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    page = _FakePage([])
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/reels",
+            max_scrolls=5,
+            stagnant_limit=1,
+        )
+    )
+
+    assert found == {}
+    assert not failed
+
+
+def test_scrape_tab_warns_when_the_scroll_cap_is_exhausted(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    messages = []
+    monkeypatch.setattr(fb, "log", messages.append)
+    page = _FakePage(
+        [["https://www.facebook.com/reel/1/"], ["https://www.facebook.com/reel/2/"]]
+    )
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/reels",
+            max_scrolls=2,
+            stagnant_limit=5,
+        )
+    )
+
+    assert list(found) == ["1", "2"]
+    assert not failed
+    assert any("max_scrolls=2" in message for message in messages)
+
+
+def test_scrape_tab_does_not_warn_when_the_feed_goes_stagnant(monkeypatch):
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    messages = []
+    monkeypatch.setattr(fb, "log", messages.append)
+    page = _FakePage([["https://www.facebook.com/reel/1/"]])
+
+    found, failed = asyncio.run(
+        fb.scrape_tab(
+            _FakeContext(page),
+            "https://www.facebook.com/example/reels",
+            max_scrolls=10,
+            stagnant_limit=1,
+        )
+    )
+
+    assert list(found) == ["1"]
+    assert not failed
+    assert not any("max_scrolls=" in message for message in messages)
+
+
 def test_main_keeps_the_prior_manifest_when_a_tab_fails(tmp_path, monkeypatch):
     out = tmp_path / "out"
     prior_items = [
@@ -1169,6 +1338,107 @@ def test_main_does_not_write_a_listing_for_a_partial_list_only_run(tmp_path, mon
     assert code != 0
     assert not (out / "manifest.json").exists()
     assert not (out / "urls.txt").exists()
+
+
+def test_main_keeps_the_prior_manifest_when_a_tab_yields_no_items(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    canonical = "https://www.facebook.com/example"
+    videos_tab = f"{canonical}/videos"
+    reels_tab = f"{canonical}/reels"
+    prior_items = [
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/", reels_tab),
+        fb.MediaItem("1", "video", "https://www.facebook.com/videos/1/", videos_tab),
+    ]
+    prior = fb.write_listing(out, "src", canonical, prior_items)
+    prior["results"] = [_ok_row(item, out) for item in prior_items]
+    prior["ok_count"] = 2
+    prior["failed_count"] = 0
+    (out / "manifest.json").write_text(json.dumps(prior, indent=2))
+    (out / "urls.txt").write_text("prior urls\n")
+    (out / "1.mp4").write_bytes(b"done")
+    manifest_before = (out / "manifest.json").read_text()
+    urls_before = (out / "urls.txt").read_text()
+
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    _install_fake_playwright(
+        monkeypatch,
+        [
+            _FakePage([["https://www.facebook.com/videos/1/"]]),
+            _FakePage([]),
+        ],
+    )
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: canonical)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 1
+    assert (out / "manifest.json").read_text() == manifest_before
+    assert (out / "urls.txt").read_text() == urls_before
+
+
+def test_main_accepts_a_zero_item_tab_without_prior_items(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    canonical = "https://www.facebook.com/example"
+
+    async def no_modals(page):
+        return None
+
+    monkeypatch.setattr(fb, "dismiss_modals", no_modals)
+    _install_fake_playwright(
+        monkeypatch,
+        [
+            _FakePage([["https://www.facebook.com/videos/1/"]]),
+            _FakePage([]),
+        ],
+    )
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: canonical)
+
+    def fake_download(item, media_dir, **kwargs):
+        (media_dir / f"{item.id}.mp4").write_bytes(b"new")
+        return _ok_row(item, media_dir)
+
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert on_disk["total_discovered"] == 1
+    assert on_disk["ok_count"] == 1
+
+
+def test_main_reports_a_partial_run_in_the_completion_summary(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    failed_tab = "https://www.facebook.com/example/reels"
+
+    async def partial_discover(canonical_url, **kwargs):
+        return [fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/")], [failed_tab]
+
+    def fake_download(item, media_dir, **kwargs):
+        (media_dir / f"{item.id}.mp4").write_bytes(b"new")
+        return _ok_row(item, media_dir)
+
+    messages = []
+    monkeypatch.setattr(fb, "log", messages.append)
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", partial_discover)
+    monkeypatch.setattr(fb, "download_item", fake_download)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 1
+    assert not any(message.startswith("[done] Collection:") for message in messages)
+    done = [message for message in messages if message.startswith("[done]")]
+    assert len(done) == 1
+    assert "Partial run" in done[0]
+    assert "left untouched" in done[0]
+    assert failed_tab in done[0]
 
 
 def test_read_info_json_ignores_non_object_payloads(tmp_path):

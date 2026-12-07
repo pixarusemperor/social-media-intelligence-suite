@@ -468,10 +468,14 @@ async def scrape_tab(
     max_scrolls: int,
     stagnant_limit: int,
     scroll_pause_ms: int = 2000,
+    prior_has_items: bool = False,
 ) -> tuple[dict[str, MediaItem], bool]:
     """Scroll one tab until ``stagnant_limit`` consecutive scrolls add nothing.
 
     Returns the items found and whether the tab failed to load or scrape fully.
+    A tab that yields nothing although an earlier manifest listed media from it
+    is treated as failed: that is how a login or checkpoint wall served with
+    HTTP 200 presents itself.
     """
     page = await context.new_page()
     await page.route("**/*", _route_block_heavy)
@@ -509,6 +513,12 @@ async def scrape_tab(
             await page.wait_for_timeout(scroll_pause_ms)
             if step % 4 == 0:
                 await dismiss_modals(page)
+        else:
+            log(
+                f"[discover] Warning: {tab_url} reached max_scrolls={max_scrolls} "
+                "before the feed stopped growing; the listing may be truncated "
+                "(raise --max-scrolls to scrape further)."
+            )
     except Exception as exc:
         log(f"[discover] Warning scraping {tab_url} after {len(found)} items: {exc}")
         failed = True
@@ -517,6 +527,12 @@ async def scrape_tab(
             await page.close()
         except Exception as exc:
             log(f"[discover] Warning closing {tab_url}: {exc}")
+    if not failed and not found and prior_has_items:
+        log(
+            f"[discover] Warning: {tab_url} yielded no items although the previous "
+            "manifest listed media from it; treating the tab as failed."
+        )
+        failed = True
     return found, failed
 
 
@@ -526,11 +542,14 @@ async def discover_page_items(
     max_scrolls: int = 80,
     stagnant_limit: int = 6,
     headed: bool = False,
+    prior_source_tabs: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[MediaItem], list[str]]:
     """Scroll every media tab of a page and return unique items, newest first.
 
     The second value lists the tab URLs that failed to load or scrape fully, so
     callers can refuse to treat a partial listing as the page's complete one.
+    ``prior_source_tabs`` is the set of tab URLs an earlier manifest recorded
+    media from; a tab in it that now yields nothing is reported as failed.
     """
     from playwright.async_api import async_playwright
 
@@ -550,6 +569,7 @@ async def discover_page_items(
                     tab_url,
                     max_scrolls=max_scrolls,
                     stagnant_limit=stagnant_limit,
+                    prior_has_items=tab_url in prior_source_tabs,
                 )
                 if tab_failed:
                     failed_tabs.append(tab_url)
@@ -581,6 +601,21 @@ def is_http_url(value: object) -> bool:
         return False
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def manifest_source_tabs(payload: dict) -> set[str]:
+    """Tab URLs that the manifest recorded at least one media item from."""
+    rows = payload.get("items")
+    if not isinstance(rows, list):
+        return set()
+    tabs: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        source_tab = row.get("source_tab")
+        if isinstance(source_tab, str) and source_tab:
+            tabs.add(source_tab)
+    return tabs
 
 
 def load_manifest_items(path: Path) -> list[MediaItem]:
@@ -753,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_scrolls=args.max_scrolls,
                 stagnant_limit=args.stagnant_limit,
                 headed=args.headed,
+                prior_source_tabs=manifest_source_tabs(prior_manifest),
             )
         )
     if args.from_manifest:
@@ -817,13 +853,19 @@ def main(argv: list[str] | None = None) -> int:
     if not failed_tabs:
         write_json_atomic(manifest_path, manifest)
 
+    if failed_tabs:
+        log(
+            f"[done] Partial run: {manifest['ok_count']}/{manifest['total_discovered']}"
+            f" of the items discovered this run are downloaded "
+            f"(failed={manifest['failed_count']}); {manifest_path} and urls.txt were "
+            f"left untouched because {', '.join(failed_tabs)} did not load fully."
+        )
+        return 1
     log(
         f"[done] Collection: {manifest['ok_count']}/{manifest['total_discovered']} downloaded "
         f"(failed={manifest['failed_count']}); this run targeted {len(targets)} item(s). "
         f"Manifest: {manifest_path}"
     )
-    if failed_tabs:
-        return 1
     return 0 if manifest["failed_count"] == 0 else 1
 
 
