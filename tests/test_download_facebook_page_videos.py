@@ -505,17 +505,11 @@ def test_main_downloads_and_records_results(tmp_path, monkeypatch):
         return [fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/")]
 
     def fake_download(item, media_dir, archive_file, **kwargs):
-        return {
-            **fb.asdict(item),
-            "status": "ok",
-            "file": str(media_dir / "2.mp4"),
-            "size_bytes": 10,
-            "title": "t",
-            "duration": 1,
-            "view_count": 2,
-            "attempts": 1,
-            "error": "",
-        }
+        (media_dir / f"{item.id}.mp4").write_bytes(b"ten bytes!")
+        (media_dir / f"{item.id}.info.json").write_text(
+            json.dumps({"title": "t", "duration": 1, "view_count": 2})
+        )
+        return _ok_row(item, media_dir)
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
     monkeypatch.setattr(fb, "discover_page_items", fake_discover)
@@ -566,6 +560,7 @@ def test_main_forwards_timeout_to_download_item(tmp_path, monkeypatch):
 
     def fake_download(item, media_dir, archive_file, **kwargs):
         seen.update(kwargs)
+        (media_dir / f"{item.id}.mp4").write_bytes(b"done")
         return _ok_row(item, media_dir)
 
     monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
@@ -683,6 +678,181 @@ def test_main_resume_limit_targets_undownloaded_items(tmp_path, monkeypatch):
     on_disk = json.loads((out / "manifest.json").read_text())
     assert sorted(row["id"] for row in on_disk["results"]) == ["2", "3"]
     assert on_disk["ok_count"] == 2
+
+
+def test_reconcile_results_requires_a_media_file_for_ok_rows(tmp_path):
+    item = fb.MediaItem("1", "reel", "https://www.facebook.com/reel/1/")
+    claimed = _ok_row(item, tmp_path)
+
+    assert fb.reconcile_results([item], {}, [claimed], tmp_path) == []
+
+    (tmp_path / "1.mp4").write_bytes(b"abc")
+    (tmp_path / "1.info.json").write_text(json.dumps({"title": "T"}))
+    [row] = fb.reconcile_results([item], {}, [claimed], tmp_path)
+    assert row["status"] == "ok"
+    assert row["title"] == "T"
+    assert row["size_bytes"] == 3
+
+
+def test_main_records_downloads_left_by_an_interrupted_run(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    items = [
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+        fb.MediaItem("1", "video", "https://www.facebook.com/videos/1/"),
+    ]
+    fb.write_listing(out, "src", "https://www.facebook.com/example", items)
+    for item in items:
+        (out / f"{item.id}.mp4").write_bytes(b"done")
+
+    def never_download(*args, **kwargs):
+        raise AssertionError("items whose media file exists must not be re-targeted")
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "download_item", never_download)
+
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(out),
+            "--from-manifest",
+            str(out / "manifest.json"),
+        ]
+    )
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert sorted(row["id"] for row in on_disk["results"]) == ["1", "2"]
+    assert on_disk["ok_count"] == 2
+    assert on_disk["failed_count"] == 0
+
+
+def test_main_drops_results_for_videos_removed_from_the_page(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    prior_items = [
+        fb.MediaItem("3", "reel", "https://www.facebook.com/reel/3/"),
+        fb.MediaItem("2", "reel", "https://www.facebook.com/reel/2/"),
+        fb.MediaItem("1", "reel", "https://www.facebook.com/reel/1/"),
+    ]
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", prior_items)
+    manifest["results"] = [_ok_row(item, out) for item in prior_items]
+    manifest["ok_count"] = 3
+    manifest["failed_count"] = 0
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    for item in prior_items:
+        (out / f"{item.id}.mp4").write_bytes(b"done")
+
+    remaining = [prior_items[1], prior_items[2]]
+
+    async def fake_discover(canonical_url, **kwargs):
+        return remaining
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert on_disk["total_discovered"] == 2
+    assert sorted(row["id"] for row in on_disk["results"]) == ["1", "2"]
+    assert on_disk["ok_count"] == 2
+    assert on_disk["failed_count"] == 0
+
+
+def test_main_clears_a_stale_failure_when_the_file_exists(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    item = fb.MediaItem("7", "reel", "https://www.facebook.com/reel/7/")
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", [item])
+    manifest["results"] = [
+        {
+            **fb.asdict(item),
+            "status": "failed",
+            "file": None,
+            "size_bytes": 0,
+            "title": "",
+            "duration": None,
+            "view_count": None,
+            "attempts": 2,
+            "error": "timed out",
+        }
+    ]
+    manifest["ok_count"] = 0
+    manifest["failed_count"] = 1
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    (out / "7.mp4").write_bytes(b"done")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert on_disk["ok_count"] == 1
+    assert on_disk["failed_count"] == 0
+    assert on_disk["results"][0]["status"] == "ok"
+    assert on_disk["results"][0]["attempts"] == 2
+
+
+def _recorded_manifest(out, item, downloaded_at):
+    manifest = fb.write_listing(out, "src", "https://www.facebook.com/example", [item])
+    manifest["results"] = [_ok_row(item, out)]
+    manifest["ok_count"] = 1
+    manifest["failed_count"] = 0
+    manifest["downloaded_at"] = downloaded_at
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    (out / f"{item.id}.mp4").write_bytes(b"done")
+    return manifest
+
+
+def test_main_list_only_keeps_the_recorded_download_time(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    item = fb.MediaItem("9", "reel", "https://www.facebook.com/reel/9/")
+    _recorded_manifest(out, item, "2026-01-01T00:00:00+00:00")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out), "--list-only"])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert on_disk["downloaded_at"] == "2026-01-01T00:00:00+00:00"
+    assert on_disk["ok_count"] == 1
+
+
+def test_main_keeps_the_download_time_when_nothing_is_left_to_download(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "out"
+    item = fb.MediaItem("9", "reel", "https://www.facebook.com/reel/9/")
+    _recorded_manifest(out, item, "2026-01-01T00:00:00+00:00")
+
+    async def fake_discover(canonical_url, **kwargs):
+        return [item]
+
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+    monkeypatch.setattr(fb, "discover_page_items", fake_discover)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    code = fb.main(["https://www.facebook.com/share/x", "--out-dir", str(out)])
+
+    assert code == 0
+    on_disk = json.loads((out / "manifest.json").read_text())
+    assert on_disk["downloaded_at"] == "2026-01-01T00:00:00+00:00"
+    assert on_disk["ok_count"] == 1
 
 
 class _FakePage:

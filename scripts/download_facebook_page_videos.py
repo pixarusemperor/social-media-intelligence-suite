@@ -227,39 +227,41 @@ def sort_results(results: list[dict]) -> list[dict]:
     return sorted(results, key=key)
 
 
-def merge_results(prior: dict[str, dict], current: list[dict]) -> list[dict]:
-    """Overlay this run's results on the previously recorded ones."""
-    merged = dict(prior)
-    for result in current:
-        merged[str(result["id"])] = result
-    return sort_results(list(merged.values()))
+def index_results(results: list[dict]) -> dict[str, dict]:
+    """Key result rows by media id."""
+    return {str(row["id"]): row for row in results if row.get("id") is not None}
 
 
-def record_results(manifest: dict, results: list[dict]) -> dict:
+def record_results(
+    manifest: dict, results: list[dict], prior_manifest: dict | None = None
+) -> dict:
+    """Record reconciled result rows and refresh ``downloaded_at``.
+
+    The timestamp only advances when the recorded rows changed, so a listing
+    or nothing-left-to-download run keeps the original download time.
+    """
+    prior_manifest = prior_manifest or {}
     ok_count = sum(1 for result in results if result.get("status") == "ok")
-    manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
     manifest["ok_count"] = ok_count
     manifest["failed_count"] = len(results) - ok_count
     manifest["results"] = results
+    if results != (prior_manifest.get("results") or []):
+        manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
+    elif prior_manifest.get("downloaded_at"):
+        manifest["downloaded_at"] = prior_manifest["downloaded_at"]
     return manifest
 
 
 def build_manifest(
-    source_url: str,
-    canonical_url: str,
-    items: list[MediaItem],
-    results: list[dict] | None = None,
+    source_url: str, canonical_url: str, items: list[MediaItem]
 ) -> dict:
-    manifest = {
+    return {
         "source_url": source_url,
         "canonical_url": canonical_url,
         "discovered_at": datetime.now(timezone.utc).isoformat(),
         "total_discovered": len(items),
         "items": [asdict(item) for item in items],
     }
-    if results:
-        record_results(manifest, results)
-    return manifest
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -273,14 +275,12 @@ def write_listing(
     source_url: str,
     canonical_url: str,
     items: list[MediaItem],
-    *,
-    results: list[dict] | None = None,
 ) -> dict:
     """Write urls.txt + manifest.json and return the manifest."""
     out_dir.mkdir(parents=True, exist_ok=True)
     urls = "\n".join(item.url for item in items)
     (out_dir / "urls.txt").write_text(urls + ("\n" if urls else ""), encoding="utf-8")
-    manifest = build_manifest(source_url, canonical_url, items, results)
+    manifest = build_manifest(source_url, canonical_url, items)
     write_json_atomic(out_dir / "manifest.json", manifest)
     return manifest
 
@@ -343,6 +343,22 @@ def read_info_json(media_dir: Path, media_id: str) -> dict:
         return {}
 
 
+def completed_result(item: MediaItem, media_file: Path, attempts: int = 1) -> dict:
+    """Build the manifest row for an item whose media file is on disk."""
+    info = read_info_json(media_file.parent, item.id)
+    return {
+        **asdict(item),
+        "status": "ok",
+        "file": str(media_file),
+        "size_bytes": media_file.stat().st_size,
+        "title": info.get("title") or "",
+        "duration": info.get("duration"),
+        "view_count": info.get("view_count"),
+        "attempts": attempts,
+        "error": "",
+    }
+
+
 def download_item(
     item: MediaItem,
     media_dir: Path,
@@ -374,18 +390,7 @@ def download_item(
             last_error = f"failed to execute {yt_dlp_bin}: {exc}"
         media_file = find_media_file(media_dir, item.id)
         if media_file is not None:
-            info = read_info_json(media_dir, item.id)
-            return {
-                **asdict(item),
-                "status": "ok",
-                "file": str(media_file),
-                "size_bytes": media_file.stat().st_size,
-                "title": info.get("title") or "",
-                "duration": info.get("duration"),
-                "view_count": info.get("view_count"),
-                "attempts": attempts,
-                "error": "",
-            }
+            return completed_result(item, media_file, attempts)
     return {
         **asdict(item),
         "status": "failed",
@@ -397,6 +402,31 @@ def download_item(
         "attempts": attempts,
         "error": last_error,
     }
+
+
+def reconcile_results(
+    items: list[MediaItem],
+    prior: dict[str, dict],
+    current: list[dict],
+    media_dir: Path,
+) -> list[dict]:
+    """Result rows describing the media files that actually exist.
+
+    Every row belongs to an item of ``items``: an item is ``ok`` exactly when
+    its media file is on disk, a failure keeps its last recorded error, and
+    items that were never attempted stay without a row.
+    """
+    latest = {**prior, **index_results(current)}
+    rows: list[dict] = []
+    for item in items:
+        row = latest.get(item.id)
+        media_file = find_media_file(media_dir, item.id)
+        if media_file is not None:
+            attempts = int(row.get("attempts") or 0) if row else 0
+            rows.append(completed_result(item, media_file, attempts))
+        elif row is not None and row.get("status") != "ok":
+            rows.append({**row, **asdict(item)})
+    return sort_results(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -513,17 +543,13 @@ async def discover_page_items(
 # ---------------------------------------------------------------------------
 
 
-def load_prior_results(path: Path) -> dict[str, dict]:
-    """Read the per-item download results of an earlier run, keyed by media id."""
+def read_manifest(path: Path) -> dict:
+    """Read a manifest.json payload written by this tool; empty when absent."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    prior: dict[str, dict] = {}
-    for row in payload.get("results") or []:
-        if isinstance(row, dict) and row.get("id") is not None:
-            prior[str(row["id"])] = row
-    return prior
+    return payload if isinstance(payload, dict) else {}
 
 
 def load_manifest_items(path: Path) -> list[MediaItem]:
@@ -659,7 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     cookies = Path(args.cookies) if args.cookies else None
     manifest_path = out_dir / "manifest.json"
-    prior_results = load_prior_results(manifest_path)
+    prior_manifest = read_manifest(manifest_path)
+    prior_results = index_results(prior_manifest.get("results") or [])
 
     log(f"[init] Input: {args.url} -> Canonical: {canonical}")
     log(f"[init] Output dir: {out_dir}")
@@ -687,13 +714,13 @@ def main(argv: list[str] | None = None) -> int:
             "Facebook served the page instead of a login or blocked page."
         )
         return 2
-    manifest = write_listing(
-        out_dir,
-        args.url,
-        canonical,
-        items,
-        results=list(prior_results.values()) or None,
+    manifest = write_listing(out_dir, args.url, canonical, items)
+    record_results(
+        manifest,
+        reconcile_results(items, prior_results, [], media_dir),
+        prior_manifest,
     )
+    write_json_atomic(manifest_path, manifest)
 
     if args.list_only:
         log(f"[done] List-only mode. Saved {out_dir / 'urls.txt'} and {manifest_path}")
@@ -714,7 +741,11 @@ def main(argv: list[str] | None = None) -> int:
         retries=args.retries,
     )
 
-    record_results(manifest, merge_results(prior_results, results))
+    record_results(
+        manifest,
+        reconcile_results(items, prior_results, results, media_dir),
+        prior_manifest,
+    )
     write_json_atomic(manifest_path, manifest)
 
     log(
