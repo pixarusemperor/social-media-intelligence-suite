@@ -1,5 +1,6 @@
 # Core Scraping, Extraction & Media Processing
 yt-dlp>=2024.3.10
+playwright>=1.40.0
 curl_cffi>=0.7.0
 requests>=2.31.0
 beautifulsoup4>=4.12.0
