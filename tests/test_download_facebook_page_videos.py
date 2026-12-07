@@ -250,6 +250,21 @@ def test_build_yt_dlp_command_without_cookies(tmp_path):
     assert "--cookies" not in cmd
 
 
+def test_find_media_file_ignores_format_temp_and_info_files(tmp_path):
+    (tmp_path / "42.f137.mp4").write_bytes(b"temp-format")
+    (tmp_path / "42.info.json").write_text("{}")
+    (tmp_path / "42.mp4.part").write_bytes(b"partial")
+    assert fb.find_media_file(tmp_path, "42") is None
+
+    (tmp_path / "42.mp4").write_bytes(b"done")
+    assert fb.find_media_file(tmp_path, "42") == tmp_path / "42.mp4"
+
+
+def test_find_media_file_accepts_other_container(tmp_path):
+    (tmp_path / "42.webm").write_bytes(b"done")
+    assert fb.find_media_file(tmp_path, "42") == tmp_path / "42.webm"
+
+
 def _fake_yt_dlp_run(media_dir: Path, media_id: str, calls: list):
     def fake_run(cmd, **kwargs):
         calls.append(cmd)

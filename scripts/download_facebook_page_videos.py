@@ -271,11 +271,17 @@ def build_yt_dlp_command(
     return command
 
 
+MEDIA_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
+
+
 def find_media_file(media_dir: Path, media_id: str) -> Path | None:
-    """Return the downloaded media file for ``media_id``, if any."""
-    for candidate in sorted(media_dir.glob(f"{media_id}.*")):
-        if candidate.suffix in {".json", ".part", ".ytdl"}:
-            continue
+    """Return the finished media file for ``media_id``, if any.
+
+    Only exact ``<id><media-extension>`` names count: yt-dlp's intermediate
+    ``<id>.f137.mp4`` format files must never be mistaken for a finished item.
+    """
+    for extension in MEDIA_EXTENSIONS:
+        candidate = media_dir / f"{media_id}{extension}"
         if candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
     return None
