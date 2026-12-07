@@ -9,7 +9,8 @@ media IDs, and downloads each item concurrently with yt-dlp.
 No Apify token, Actor, or credit is used anywhere in this pipeline.
 
 Pipeline:
-1. Resolve /share/... short links to the canonical page URL (curl redirect).
+1. Resolve /share/... short links to the canonical page URL (curl redirect);
+   a login redirect is unwrapped through its one-level ``next`` page.
 2. Scroll /videos and /reels in headless Chromium until no new links appear.
 3. Write urls.txt + manifest.json (one entry per unique video/reel ID).
 4. Download .mp4 + .info.json per item via yt-dlp, resumable through the
