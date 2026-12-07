@@ -245,14 +245,15 @@ def record_results(
     or nothing-left-to-download run keeps the original download time.
     """
     prior_manifest = prior_manifest or {}
+    prior_downloaded_at = prior_manifest.get("downloaded_at")
     ok_count = sum(1 for result in results if result.get("status") == "ok")
     manifest["ok_count"] = ok_count
     manifest["failed_count"] = len(results) - ok_count
     manifest["results"] = results
     if results != (prior_manifest.get("results") or []):
         manifest["downloaded_at"] = datetime.now(timezone.utc).isoformat()
-    elif prior_manifest.get("downloaded_at"):
-        manifest["downloaded_at"] = prior_manifest["downloaded_at"]
+    elif isinstance(prior_downloaded_at, str) and prior_downloaded_at:
+        manifest["downloaded_at"] = prior_downloaded_at
     return manifest
 
 
@@ -557,11 +558,20 @@ def read_manifest(path: Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
+def is_http_url(value: object) -> bool:
+    """True when ``value`` is an absolute http(s) URL usable as an argv token."""
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
 def load_manifest_items(path: Path) -> list[MediaItem]:
     """Read media items back from a manifest.json written by this tool.
 
     A missing, unreadable, or malformed manifest yields no items rather than an
-    exception; rows without an id or url are skipped.
+    exception; rows whose id, url, kind, or source_tab cannot be used as typed
+    :class:`MediaItem` fields are skipped.
     """
     payload = read_manifest(path)
     rows = payload.get("items")
@@ -573,14 +583,20 @@ def load_manifest_items(path: Path) -> list[MediaItem]:
             continue
         media_id = row.get("id")
         url = row.get("url")
-        if media_id in (None, "") or not url:
+        kind = row.get("kind")
+        source_tab = row.get("source_tab")
+        if media_id in (None, "") or not is_http_url(url):
+            continue
+        if (kind is not None and not isinstance(kind, str)) or (
+            source_tab is not None and not isinstance(source_tab, str)
+        ):
             continue
         items.append(
             MediaItem(
                 id=str(media_id),
-                kind=row.get("kind") or "video",
+                kind=kind or "video",
                 url=url,
-                source_tab=row.get("source_tab") or "",
+                source_tab=source_tab or "",
             )
         )
     return sort_items(items)

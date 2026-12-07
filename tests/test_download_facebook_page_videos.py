@@ -442,6 +442,24 @@ def test_load_manifest_items_skips_rows_without_an_id_or_url(tmp_path):
     ]
 
 
+def test_load_manifest_items_skips_rows_with_unusable_field_types(tmp_path):
+    payload = {
+        "items": [
+            {"id": 2, "url": "https://x/reel/2/"},
+            {"id": 3, "url": 98765},
+            {"id": 4, "url": "--exec=touch /tmp/pwned"},
+            {"id": 5, "url": "/reel/5/"},
+            {"id": 6, "url": "https://x/reel/6/", "kind": 7},
+            {"id": 8, "url": "https://x/reel/8/", "source_tab": ["videos"]},
+        ]
+    }
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(payload))
+    assert fb.load_manifest_items(path) == [
+        fb.MediaItem("2", "video", "https://x/reel/2/")
+    ]
+
+
 # ---------------------------------------------------------------------------
 # main() integration (discovery mocked, download skipped)
 # ---------------------------------------------------------------------------
@@ -629,6 +647,35 @@ def test_main_rejects_an_unloadable_from_manifest(tmp_path, monkeypatch):
             str(out),
             "--from-manifest",
             str(tmp_path / "missing.json"),
+        ]
+    )
+
+    assert code == 2
+    assert not (out / "manifest.json").exists()
+    assert not (out / "urls.txt").exists()
+
+
+def test_main_rejects_a_manifest_whose_rows_have_unusable_urls(tmp_path, monkeypatch):
+    monkeypatch.setattr(fb, "resolve_page_url", lambda url: "https://www.facebook.com/example")
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("discovery must not run with --from-manifest")
+
+    monkeypatch.setattr(fb, "discover_page_items", boom)
+    monkeypatch.setattr(
+        fb, "download_item", lambda *args, **kwargs: pytest.fail("nothing to download")
+    )
+
+    source = tmp_path / "manifest.json"
+    source.write_text(json.dumps({"items": [{"id": 12, "url": 98765}]}))
+    out = tmp_path / "out"
+    code = fb.main(
+        [
+            "https://www.facebook.com/share/x",
+            "--out-dir",
+            str(out),
+            "--from-manifest",
+            str(source),
         ]
     )
 
