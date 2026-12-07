@@ -83,6 +83,36 @@ def test_resolve_page_url_uses_curl_effective_url(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("auth_path", ["login", "login.php", "checkpoint"])
+def test_resolve_page_url_recovers_page_from_login_redirect(monkeypatch, auth_path):
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                f"https://www.facebook.com/{auth_path}/?next=https%3A%2F%2Fwww.facebook.com"
+                "%2Fsantebio237officiel%3Frdid%3D1%26share_url%3Dx\n"
+            ),
+        )
+
+    monkeypatch.setattr(fb.subprocess, "run", fake_run)
+    assert fb.resolve_page_url("https://www.facebook.com/share/1GGaUUuc87/") == (
+        "https://www.facebook.com/santebio237officiel"
+    )
+
+
+def test_resolve_page_url_recovers_page_from_relative_login_next(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="https://www.facebook.com/login/?next=%2Fsantebio237officiel\n"
+        )
+
+    monkeypatch.setattr(fb.subprocess, "run", fake_run)
+    assert fb.resolve_page_url("https://www.facebook.com/share/x/") == (
+        "https://www.facebook.com/santebio237officiel"
+    )
+
+
 def test_resolve_page_url_falls_back_to_input_on_error(monkeypatch):
     def fake_run(cmd, **kwargs):
         raise OSError("curl missing")

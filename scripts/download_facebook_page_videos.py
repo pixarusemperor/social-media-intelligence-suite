@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -104,6 +104,31 @@ def canonicalize_page_url(url: str) -> str:
     return f"{scheme}://{host}{page_path}"
 
 
+FACEBOOK_AUTH_PATH_SEGMENTS = {"login", "login.php", "checkpoint", "checkpoint_block"}
+
+
+def unwrap_facebook_login_redirect(url: str) -> str:
+    """Return the page URL carried in the ``next`` param of a login redirect.
+
+    Anonymous visits to a page URL are redirected to
+    ``/login/?next=<page>``; the page identity lives only in ``next``. Only one
+    level is unwrapped, and only to another Facebook URL, so a nested login
+    redirect cannot loop.
+    """
+    parsed = urlparse(url)
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if not segments or segments[0] not in FACEBOOK_AUTH_PATH_SEGMENTS:
+        return url
+    next_values = parse_qs(parsed.query).get("next")
+    if not next_values:
+        return url
+    candidate = urljoin(url, next_values[0].strip())
+    host = urlparse(candidate).netloc
+    if host != "facebook.com" and not host.endswith(".facebook.com"):
+        return url
+    return candidate
+
+
 def resolve_page_url(url: str, curl_bin: str = "curl", timeout: int = 15) -> str:
     """Resolve /share/... redirects to the canonical Facebook page URL."""
     try:
@@ -127,6 +152,7 @@ def resolve_page_url(url: str, curl_bin: str = "curl", timeout: int = 15) -> str
         effective = (result.stdout or "").strip()
     except (OSError, subprocess.SubprocessError):
         effective = ""
+    effective = unwrap_facebook_login_redirect(effective)
     if "facebook.com" not in effective:
         effective = url
     return canonicalize_page_url(effective)
