@@ -92,5 +92,43 @@ All transcripts are organized in clean, indexed directories:
 ### Reproducing on Any Other Channel
 To extract transcripts from any other YouTube channel for $0:
 ```bash
-python3 /root/Apify/scripts/extract_youtube_transcripts.py "https://www.youtube.com/@TARGET_CHANNEL" --workers 6
+# --proxy defaults to the Privoxy gateway: curl_cffi talks HTTP to Privoxy on
+# 8118, which forwards to the Tor SOCKS5 listener on 9050 (the proven recipe).
+python3 /root/Apify/scripts/extract_youtube_transcripts.py \
+  "https://www.youtube.com/@TARGET_CHANNEL" \
+  --output-dir "transcripts/TARGET_CHANNEL" \
+  --proxy "http://127.0.0.1:8118" \
+  --workers 6
 ```
+
+Verify the network recipe on one video without writing files:
+```bash
+python3 /root/Apify/scripts/extract_youtube_transcripts.py \
+  --video qAToBMDo6-s --dry-run --output-dir /tmp/yt-check
+```
+
+### Identity Rotation: The Part That Keeps the Crawl Alive
+A datacenter IP alone is not enough: even with Chrome TLS impersonation, the
+watch page answers `Sign in to confirm you're not a bot` and `/api/timedtext`
+answers HTTP 429 whenever the Tor exit is dirty. The harvester therefore treats
+the Tor identity as a renewable resource:
+
+1. Every request goes through Privoxy `127.0.0.1:8118` (forwarding to the Tor
+   SOCKS5 listener on `127.0.0.1:9050`) with curl_cffi `chrome124` TLS/HTTP2
+   impersonation.
+2. The player response is read through the InnerTube **VISIONOS** client, which
+   keeps returning `playabilityStatus: OK` and `captionTracks` from Tor exits
+   where the web watch page demands a login.
+3. On HTTP 429/403, a body containing `Sign in to confirm you're not a bot`, or
+   `playabilityStatus: LOGIN_REQUIRED`, the script opens the Tor control port
+   `127.0.0.1:9051`, authenticates with the hex-encoded cookie at
+   `/run/tor/control.authcookie`, sends `SIGNAL NEWNYM`, closes, waits a few
+   seconds, and retries. Attempts are bounded by `--max-attempts`; concurrent
+   workers share one rotation so they do not stampede the control port.
+4. Tor circuits are short-lived by default: `MaxCircuitDirtiness` is 900 seconds,
+   so one identity cannot carry a whole channel crawl. Rotate per video or per
+   retry as this script does instead of pinning a single exit.
+
+A missing control port or cookie never aborts a run: rotation degrades to a
+clear log line and the request retries on the current circuit. No new Python
+dependency is needed; the control channel is plain stdlib `socket`.
