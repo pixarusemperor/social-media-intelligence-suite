@@ -302,12 +302,26 @@ python3 scripts/extract_youtube_channel.py \
 
 ### Extract YouTube Transcripts (Subtitles)
 ```bash
-# Extract transcripts in clean .txt, .srt, and .json without paid proxies
+# Extract transcripts in clean .txt, .srt, and .json without paid proxies.
+# Every request goes through Privoxy (8118, forwarding to Tor); on HTTP 429 or a
+# bot wall the script asks Tor for a fresh identity (SIGNAL NEWNYM) and retries.
 python3 scripts/extract_youtube_transcripts.py \
-  --channel "https://www.youtube.com/@markbuildsbrands" \
+  "https://www.youtube.com/@markbuildsbrands" \
   --output-dir "transcripts/markbuildsbrands" \
-  --proxy "socks5://127.0.0.1:9050"
+  --proxy "http://127.0.0.1:8118"
+
+# Verify the recipe on a single video without writing any files
+python3 scripts/extract_youtube_transcripts.py \
+  --video qAToBMDo6-s --dry-run --output-dir /tmp/yt-check
 ```
+
+Tor identity rotation uses the control port `127.0.0.1:9051` and the hex-encoded
+cookie `/run/tor/control.authcookie` (override with `--tor-control-port`,
+`--tor-cookie`, `--max-attempts`, `--rotation-wait`, or disable with
+`--no-rotation`; a missing control port or cookie is a logged no-op). Tor's
+`MaxCircuitDirtiness` defaults to 900 seconds, so identities are short-lived by
+design: the harvester rotates per video or per retry instead of pinning one exit
+for a whole channel crawl.
 
 ### Extract Facebook Page Posts, Images & Comments
 ```bash
